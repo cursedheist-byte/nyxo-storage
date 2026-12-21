@@ -1,0 +1,27 @@
+# Build output
+/build/
+/out/
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.ilk
+*.exp
+
+# CMake / IDE
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+.vs/
+.vscode/
+*.user
+
+# Local secrets - never commit credentials
+scripts/telegram.local.bat
+scripts/*.local.bat
+
+# Runtime data
+*.log
+/tmp/

@@ -1,0 +1,1050 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "nyxo/env.h"
+#include "nyxo/metadata/store.h"
+#include "nyxo/security/hash.h"
+#include "nyxo/storage/engine.h"
+
+using namespace nyxo::metadata;
+using namespace nyxo::storage;
+using namespace nyxo::telegram;
+
+namespace {
+
+constexpr std::uint64_t KiB = 1024;
+
+std::filesystem::path testRoot() {
+    if (const auto env = nyxo::envVar("NYXO_TEST_DIR"); !env.empty()) return env;
+    return std::filesystem::temp_directory_path() / "nyxo-tests";
+}
+
+// In-memory Telegram double. Stores uploaded payloads and serves downloads
+// with real prefix semantics, so the engine's chunking/caching/verification is
+// exercised without network access.
+class FakeBackend final : public TelegramBackend {
+public:
+    mutable std::mutex mu;
+    std::map<std::string, std::string> remote;
+    std::map<std::string, std::int64_t> prefix;
+    std::atomic<int> nextId{1000};
+    std::atomic<int> uploadCalls{0};
+    std::atomic<int> downloadCalls{0};
+    std::atomic<int> readCalls{0};
+    std::atomic<int> deleteCalls{0};
+    std::atomic<int> failNextUploads{0};
+    bool deferUploads = false;
+    bool failDeletes = false;
+    std::int64_t chatId = 4242;
+
+    bool start(const BackendConfig&, std::string*) override { return true; }
+    void stop() override {}
+    AuthState authState() const override { return AuthState::Ready; }
+    BackendStatus status() const override { return BackendStatus{ConnectionState::Ready, BackendError::None, {}}; }
+    AccountInfo account() const override { return AccountInfo{}; }
+    std::string lastError() const override { return {}; }
+    bool submitPhoneNumber(std::string_view) override { return false; }
+    bool submitCode(std::string_view) override { return false; }
+    bool submitPassword(std::string_view) override { return false; }
+    bool resendCode() override { return false; }
+    void requestQrLogin() override {}
+    std::string qrLink() const override { return {}; }
+    void logOut() override {}
+
+    UploadResult uploadFile(const std::string& localPath, int, const ProgressFn& onProgress) override {
+        ++uploadCalls;
+        UploadResult r;
+        {
+            std::lock_guard lock(mu);
+            if (deferUploads) {
+                r.error = BackendError::Cancelled;
+                r.message = "deferred by test";
+                return r;
+            }
+        }
+        if (failNextUploads.load() > 0) {
+            --failNextUploads;
+            r.error = BackendError::Remote;
+            r.message = "simulated upload failure";
+            return r;
+        }
+        std::ifstream in(localPath, std::ios::binary);
+        if (!in) {
+            r.error = BackendError::Io;
+            r.message = "staging file unreadable in fake backend";
+            return r;
+        }
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string id = std::to_string(nextId.fetch_add(1));
+        {
+            std::lock_guard lock(mu);
+            remote[id] = bytes;
+            prefix[id] = 0;
+        }
+        if (onProgress) onProgress(TransferProgress{id, static_cast<std::int64_t>(bytes.size()), static_cast<std::int64_t>(bytes.size())});
+        r.error = BackendError::None;
+        r.file.id = id;
+        r.file.size = static_cast<std::int64_t>(bytes.size());
+        r.chatId = chatId;
+        r.messageId = std::stoll(id);
+        return r;
+    }
+
+    DownloadResult downloadRange(const std::string& fileId, std::int64_t offset, std::int64_t limit,
+                                 int, const ProgressFn&) override {
+        ++downloadCalls;
+        DownloadResult r;
+        std::lock_guard lock(mu);
+        auto it = remote.find(fileId);
+        if (it == remote.end()) {
+            r.error = BackendError::NotFound;
+            r.message = "no such remote file in fake";
+            return r;
+        }
+        const auto size = static_cast<std::int64_t>(it->second.size());
+        const auto target = std::min<std::int64_t>(size, offset + limit);
+        prefix[fileId] = std::max(prefix[fileId], target);
+        r.error = BackendError::None;
+        r.file.id = fileId;
+        r.file.size = size;
+        r.file.downloadedPrefix = prefix[fileId];
+        r.file.downloadComplete = prefix[fileId] >= size;
+        return r;
+    }
+
+    bool readFile(const std::string& fileId, std::int64_t offset, std::int64_t count, std::string& out,
+                  std::string* error) override {
+        ++readCalls;
+        out.clear();
+        std::lock_guard lock(mu);
+        auto it = remote.find(fileId);
+        if (it == remote.end()) {
+            if (error) *error = "no such remote file in fake";
+            return false;
+        }
+        const auto size = static_cast<std::int64_t>(it->second.size());
+        const auto start = std::max<std::int64_t>(0, offset);
+        const auto end = std::min<std::int64_t>({size, prefix[fileId], offset + count});
+        if (start >= end) {
+            if (error) *error = "requested range is not in the downloaded prefix";
+            return false;
+        }
+        out.assign(it->second.begin() + start, it->second.begin() + end);
+        return true;
+    }
+
+    RemoteFile fileInfo(const std::string& fileId) override {
+        RemoteFile rf;
+        std::lock_guard lock(mu);
+        auto it = remote.find(fileId);
+        if (it != remote.end()) {
+            rf.id = fileId;
+            rf.size = static_cast<std::int64_t>(it->second.size());
+        }
+        return rf;
+    }
+
+    bool deleteRemote(std::int64_t, std::int64_t messageId, std::string* error) override {
+        ++deleteCalls;
+        std::lock_guard lock(mu);
+        if (failDeletes) {
+            if (error) *error = "simulated delete failure";
+            return false;
+        }
+        remote.erase(std::to_string(messageId));
+        return true;
+    }
+
+    // Test hooks.
+    void corrupt(const std::string& fileId, std::size_t pos) {
+        std::lock_guard lock(mu);
+        auto& s = remote.at(fileId);
+        s[pos] = static_cast<char>(s[pos] ^ 0x5a);
+    }
+    void setDefer(bool v) {
+        std::lock_guard lock(mu);
+        deferUploads = v;
+    }
+    std::size_t remoteCount() {
+        std::lock_guard lock(mu);
+        return remote.size();
+    }
+    std::vector<std::string> remoteIds() {
+        std::lock_guard lock(mu);
+        std::vector<std::string> ids;
+        for (const auto& [id, _] : remote) ids.push_back(id);
+        return ids;
+    }
+};
+
+struct Fixture {
+    std::filesystem::path dir;
+    std::filesystem::path dbPath;
+    std::filesystem::path staging;
+    MetadataStore store;
+    FakeBackend fake;
+    std::unique_ptr<StorageEngine> engine;
+    nyxo::security::MasterKey key = nyxo::security::MasterKey::generate();
+
+    Fixture() {
+        std::random_device rd;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = testRoot() / ("engine-" + std::to_string(stamp) + "-" + std::to_string(rd() % 100000));
+        staging = dir / "staging";
+        std::filesystem::create_directories(staging);
+        dbPath = dir / "nyxo.db";
+        std::string err;
+        if (!store.open(dbPath.string(), &err)) throw std::runtime_error("open: " + err);
+    }
+    ~Fixture() {
+        if (engine) engine->stop();
+        store.close();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    EngineConfig smallConfig() {
+        EngineConfig cfg;
+        cfg.stagingDir = staging;
+        cfg.key = key;
+        cfg.blockSize = 64 * KiB;
+        cfg.segmentSize = 128 * KiB;
+        cfg.uploadConcurrency = 2;
+        cfg.ramCacheBytes = 4 * 1024 * KiB;
+        cfg.uploadRetries = 2;
+        cfg.uploadRetryDelay = std::chrono::milliseconds(5);
+        return cfg;
+    }
+
+    void start(const EngineConfig& cfg) {
+        engine = std::make_unique<StorageEngine>(store, fake);
+        std::string err;
+        ASSERT_TRUE(engine->start(cfg, &err)) << err;
+    }
+
+    std::string payload(std::size_t size, std::uint32_t seed) const {
+        std::string out(size, '\0');
+        std::mt19937 rng(seed);
+        for (std::size_t i = 0; i < size; ++i) out[i] = static_cast<char>(rng() & 0xff);
+        return out;
+    }
+};
+
+std::string readAll(StorageEngine& engine, std::int64_t nodeId, std::uint64_t offset, std::size_t length) {
+    std::string out;
+    std::vector<std::byte> buf(length);
+    const auto r = engine.read(nodeId, offset, std::span<std::byte>(buf));
+    if (!r.ok) return {};
+    return std::string(reinterpret_cast<const char*>(buf.data()), r.bytesRead);
+}
+
+bool waitFor(const std::function<bool()>& pred, std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return pred();
+}
+
+}  // namespace
+
+TEST(Engine, WriteReadAndTruncateBeforeSeal) {
+    Fixture f;
+    f.start(f.smallConfig());
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "note.txt", &err);
+    ASSERT_NE(id, 0) << err;
+
+    const std::string data = "hello world, this is a staged file";
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err)) << err;
+    EXPECT_EQ(f.store.node(id)->size, data.size());
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::LocalPending);
+
+    EXPECT_EQ(readAll(*f.engine, id, 0, data.size()), data);
+    EXPECT_EQ(readAll(*f.engine, id, 6, 5), "world");
+    EXPECT_EQ(readAll(*f.engine, id, data.size(), 10), "");
+
+    // Random-access overwrite in the middle does not shift other bytes.
+    const std::string patch = "THERE";
+    ASSERT_TRUE(f.engine->write(id, 6, std::as_bytes(std::span(patch)), &err)) << err;
+    std::string expected = data;
+    expected.replace(6, patch.size(), patch);
+    EXPECT_EQ(readAll(*f.engine, id, 0, expected.size()), expected);
+
+    // Truncate down.
+    ASSERT_TRUE(f.engine->setEndOfFile(id, 11, &err)) << err;
+    EXPECT_EQ(f.store.node(id)->size, 11u);
+    EXPECT_EQ(readAll(*f.engine, id, 0, 100), expected.substr(0, 11));
+
+    // Extend: the gap reads back as zero bytes.
+    ASSERT_TRUE(f.engine->setEndOfFile(id, 40, &err)) << err;
+    std::string ext = readAll(*f.engine, id, 0, 40);
+    ASSERT_EQ(ext.size(), 40u);
+    EXPECT_EQ(ext.substr(0, 11), expected.substr(0, 11));
+    EXPECT_EQ(ext.substr(11), std::string(29, '\0'));
+    EXPECT_EQ(f.fake.uploadCalls.load(), 0);  // nothing uploaded before seal
+}
+
+TEST(Engine, SealUploadsThenReadsFromVerifiedRemoteBlocks) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "photo.raw", &err);
+    ASSERT_NE(id, 0);
+
+    // 300 KiB > segmentSize (128 KiB) => 3 segments; 5 blocks (64 KiB each).
+    const std::string data = f.payload(300 * 1024, 7);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+
+    const auto node = f.store.node(id);
+    ASSERT_TRUE(node.has_value());
+    EXPECT_EQ(node->sync, SyncState::Synced);
+    EXPECT_EQ(node->size, data.size());
+    EXPECT_EQ(node->hash, nyxo::security::sha256Hex(data));
+
+    const auto segs = f.store.segments(id);
+    ASSERT_EQ(segs.size(), 3u);
+    for (const auto& s : segs) {
+        EXPECT_EQ(s.state, SegmentState::Confirmed);
+        EXPECT_FALSE(s.remoteFileId.empty());
+        EXPECT_EQ(s.remoteChatId, f.fake.chatId);
+        EXPECT_NE(s.remoteMessageId, 0);
+        EXPECT_EQ(s.uploadedBytes, s.length);
+    }
+    EXPECT_EQ(segs[0].length, 128 * KiB);
+    EXPECT_EQ(segs[1].length, 128 * KiB);
+    EXPECT_EQ(segs[2].length, 44 * KiB);
+
+    EXPECT_EQ(f.fake.uploadCalls.load(), 3);
+    EXPECT_EQ(f.fake.remoteCount(), 3u);
+    EXPECT_EQ(f.store.chunksForNode(id).size(), 5u);
+
+    // Staging files are released only after confirmation.
+    EXPECT_FALSE(std::filesystem::exists(f.staging / ("node-" + std::to_string(id) + ".part")));
+    for (const auto& s : segs) EXPECT_FALSE(std::filesystem::exists(s.stagingPath));
+
+    EXPECT_EQ(f.engine->stats().syncedBytes, data.size());
+    EXPECT_EQ(f.engine->stats().pendingBytes, 0u);
+
+    // Whole-file read, spanning all segments.
+    EXPECT_EQ(readAll(*f.engine, id, 0, data.size()), data);
+
+    // Unaligned reads across block and segment boundaries.
+    EXPECT_EQ(readAll(*f.engine, id, 65530, 20), data.substr(65530, 20));
+    EXPECT_EQ(readAll(*f.engine, id, 128 * KiB - 10, 40), data.substr(128 * KiB - 10, 40));
+    EXPECT_EQ(readAll(*f.engine, id, 128 * KiB + 17, 3 * 1024), data.substr(128 * KiB + 17, 3 * 1024));
+    EXPECT_EQ(readAll(*f.engine, id, 0, 1), data.substr(0, 1));
+    EXPECT_EQ(readAll(*f.engine, id, data.size() - 1, 1), data.substr(data.size() - 1, 1));
+
+    // Second pass over cached blocks hits the RAM cache and does not re-read
+    // the backend for blocks already verified.
+    const auto readsBefore = f.fake.readCalls.load();
+    EXPECT_EQ(readAll(*f.engine, id, 0, 300 * 1024), data);
+    EXPECT_EQ(f.fake.readCalls.load(), readsBefore);
+    EXPECT_GT(f.engine->stats().cacheHits, 0u);
+
+    // A synchronized file can be edited in place: the engine re-stages its
+    // content on the first Write/SetFileSize after the upload completed, which
+    // is exactly how Notepad, Word and any other in-place editor saves. This
+    // replaced an assertion that a Synced file could not be modified at all -
+    // that refusal was the bug behind "every second save asks for a location".
+    EXPECT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(std::string_view("x"))), &err))
+        << err;
+    EXPECT_TRUE(f.engine->setEndOfFile(id, 1, &err)) << err;
+    const auto edited = f.store.node(id);
+    ASSERT_TRUE(edited.has_value());
+    EXPECT_EQ(edited->sync, SyncState::LocalPending);
+    EXPECT_EQ(edited->size, 1U);
+}
+
+TEST(Engine, IntegrityFailureIsDetectedAndNotServed) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.ramCacheBytes = 0;
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "corrupt.bin", &err);
+    const std::string data = f.payload(150 * 1024, 11);  // 3 blocks: 64K, 64K, 22K
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+
+    // Block 2 is the first block of segment 1 (segments are 128 KiB). Corrupt
+    // a byte inside that block on the remote side.
+    const auto seg1 = *f.store.segment(id, 1);
+    f.fake.corrupt(seg1.remoteFileId, 5);
+
+    // Block 0 is intact and verifies.
+    std::vector<std::byte> buf(1024);
+    const auto ok = f.engine->read(id, 0, std::span<std::byte>(buf));
+    ASSERT_TRUE(ok.ok) << ok.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data(), 1024), 0);
+
+    // Block 1 is intact too.
+    const auto ok1 = f.engine->read(id, 64 * 1024 + 17, std::span<std::byte>(buf));
+    ASSERT_TRUE(ok1.ok) << ok1.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data() + 64 * 1024 + 17, 1024), 0);
+
+    // Block 2 contains the corrupted byte: the whole block is rejected, even a
+    // read that does not overlap the byte itself (verification is per block).
+    const auto bad = f.engine->read(id, 2 * 64 * 1024, std::span<std::byte>(buf));
+    EXPECT_FALSE(bad.ok);
+    EXPECT_TRUE(bad.integrityFailure);
+    EXPECT_NE(bad.error.find("integrity"), std::string::npos) << bad.error;
+}
+
+TEST(Engine, UploadFailureNeverReportsSynced) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadRetries = 1;
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "fail.bin", &err);
+    const std::string data = f.payload(50 * 1024, 3);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+
+    f.fake.failNextUploads.store(100);
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    EXPECT_FALSE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+
+    const auto node = f.store.node(id);
+    EXPECT_EQ(node->sync, SyncState::Failed);
+    const auto seg = *f.store.segment(id, 0);
+    EXPECT_EQ(seg.state, SegmentState::Failed);
+    EXPECT_TRUE(seg.remoteFileId.empty());
+    EXPECT_EQ(f.engine->stats().syncedBytes, 0u);
+    EXPECT_EQ(f.engine->stats().pendingBytes, data.size());
+    EXPECT_EQ(f.fake.uploadCalls.load(), 2);  // initial + 1 retry
+    // Staging is preserved so the bytes are not lost on failure.
+    EXPECT_TRUE(std::filesystem::exists(seg.stagingPath));
+
+    std::string integrity;
+    EXPECT_TRUE(f.store.checkIntegrity(&integrity)) << integrity;
+}
+
+TEST(Engine, TransientUploadFailureIsRetriedThenSynced) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadRetries = 3;
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "retry.bin", &err);
+    const std::string data = f.payload(80 * 1024, 5);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+    f.fake.failNextUploads.store(1);
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.fake.uploadCalls.load(), 2);
+    EXPECT_EQ(readAll(*f.engine, id, 0, data.size()), data);
+}
+
+TEST(Engine, EmptyFileBecomesSyncedWithoutUpload) {
+    Fixture f;
+    f.start(f.smallConfig());
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "empty.txt", &err);
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    EXPECT_TRUE(f.engine->waitForSync(id, std::chrono::milliseconds(500)));
+    const auto node = f.store.node(id);
+    EXPECT_EQ(node->sync, SyncState::Synced);
+    EXPECT_EQ(node->size, 0u);
+    EXPECT_EQ(node->hash, nyxo::security::sha256Hex(std::string_view{}));
+    EXPECT_EQ(f.fake.uploadCalls.load(), 0);
+    EXPECT_TRUE(f.store.segments(id).empty());
+    EXPECT_EQ(readAll(*f.engine, id, 0, 16), "");
+}
+
+TEST(Engine, CacheIsBoundedAndEvictsLeastRecentlyUsed) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.blockSize = 64 * KiB;
+    cfg.segmentSize = 128 * KiB;
+    cfg.ramCacheBytes = 64 * KiB;  // room for exactly one block
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "cache.bin", &err);
+    const std::string data = f.payload(256 * 1024, 13);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+
+    for (std::uint64_t i = 0; i < 4; ++i) {
+        const auto part = readAll(*f.engine, id, i * 64 * KiB, 64 * KiB);
+        ASSERT_EQ(part.size(), 64 * KiB);
+        EXPECT_EQ(std::memcmp(part.data(), data.data() + i * 64 * KiB, 64 * KiB), 0);
+        EXPECT_LE(f.engine->stats().cacheBytes, 64 * KiB);
+    }
+    const auto s1 = f.engine->stats();
+    EXPECT_EQ(s1.cacheBytes, 64 * KiB);
+    EXPECT_EQ(s1.cacheMisses, 4u);
+
+    // Last block is still cached => hit, no backend read.
+    const auto reads = f.fake.readCalls.load();
+    (void)readAll(*f.engine, id, 3 * 64 * KiB, 64 * KiB);
+    EXPECT_EQ(f.fake.readCalls.load(), reads);
+    EXPECT_EQ(f.engine->stats().cacheHits, 1u);
+
+    // Earliest block was evicted => cache miss, must be fetched again.
+    (void)readAll(*f.engine, id, 0, 64 * KiB);
+    EXPECT_GT(f.fake.readCalls.load(), reads);
+    EXPECT_EQ(f.engine->stats().cacheMisses, 5u);
+    EXPECT_EQ(f.engine->stats().cacheBytes, 64 * KiB);
+}
+
+TEST(Engine, InterruptedUploadsAreRecoveredAfterRestart) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadConcurrency = 1;
+    const std::string data = f.payload(200 * 1024, 17);  // 2 segments
+    std::int64_t id = 0;
+    {
+        f.start(cfg);
+        std::string err;
+        id = f.engine->createFile(kRootId, "resume.bin", &err);
+        ASSERT_NE(id, 0);
+        ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+        f.fake.setDefer(true);
+        ASSERT_TRUE(f.engine->seal(id, &err));
+        // Worker marks the segment Uploading and gets Cancelled from the fake.
+        ASSERT_TRUE(waitFor([&] {
+            auto s = f.store.segment(id, 0);
+            return s && s->state == SegmentState::Uploading;
+        }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        f.engine->stop();
+    }
+
+    // Node is not synced and nothing was confirmed remotely.
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Uploading);
+    EXPECT_EQ(f.store.segment(id, 0)->state, SegmentState::Uploading);
+    // Depending on thread timing the second segment may still be queued; either
+    // way it is unconfirmed and nothing was accepted by Telegram.
+    const auto s1 = f.store.segment(id, 1)->state;
+    EXPECT_TRUE(s1 == SegmentState::Pending || s1 == SegmentState::Uploading);
+    EXPECT_EQ(f.fake.remoteCount(), 0u);
+    EXPECT_EQ(f.store.syncedBytes(), 0u);
+
+    // Restart: recover() requeues both segments and the upload completes.
+    f.fake.setDefer(false);
+    auto engine2 = std::make_unique<StorageEngine>(f.store, f.fake);
+    std::string err;
+    ASSERT_TRUE(engine2->start(cfg, &err)) << err;
+    ASSERT_TRUE(engine2->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.fake.remoteCount(), 2u);
+    for (const auto& s : f.store.segments(id)) {
+        EXPECT_EQ(s.state, SegmentState::Confirmed);
+        EXPECT_FALSE(std::filesystem::exists(s.stagingPath));
+    }
+    std::vector<std::byte> buf(200 * 1024);
+    auto rr = engine2->read(id, 0, std::span<std::byte>(buf.data(), buf.size()));
+    ASSERT_TRUE(rr.ok) << rr.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data(), data.size()), 0);
+    engine2->stop();
+}
+
+TEST(Engine, MissingStagingAfterRestartRequiresRecovery) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadConcurrency = 1;
+    std::int64_t id = 0;
+    {
+        f.start(cfg);
+        std::string err;
+        id = f.engine->createFile(kRootId, "lost.bin", &err);
+        const std::string data = f.payload(100 * 1024, 19);
+        ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+        f.fake.setDefer(true);
+        ASSERT_TRUE(f.engine->seal(id, &err));
+        ASSERT_TRUE(waitFor([&] {
+            auto s = f.store.segment(id, 0);
+            return s && s->state == SegmentState::Uploading;
+        }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        f.engine->stop();
+    }
+    f.fake.setDefer(false);
+    const auto seg = *f.store.segment(id, 0);
+    std::filesystem::remove(seg.stagingPath);
+
+    auto engine2 = std::make_unique<StorageEngine>(f.store, f.fake);
+    std::string err;
+    ASSERT_TRUE(engine2->start(cfg, &err)) << err;
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::RecoveryRequired);
+    EXPECT_EQ(f.store.segment(id, 0)->state, SegmentState::Failed);
+    EXPECT_FALSE(engine2->waitForSync(id, std::chrono::milliseconds(300)));
+    EXPECT_EQ(f.fake.uploadCalls.load(), 1);  // only the deferred attempt, none after recovery
+    EXPECT_EQ(f.store.syncedBytes(), 0u);
+    engine2->stop();
+}
+
+TEST(Engine, RemoveDeletesRemoteObjectsAndReportsWarnings) {
+    Fixture f;
+    f.start(f.smallConfig());
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "remove.bin", &err);
+    const std::string data = f.payload(150 * 1024, 23);  // 2 segments
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    ASSERT_EQ(f.fake.remoteCount(), 2u);
+
+    // First attempt: Telegram refuses deletions. Metadata goes away, but the
+    // failure is surfaced as a warning instead of being hidden.
+    f.fake.failDeletes = true;
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(f.engine->remove(id, &warnings, &err)) << err;
+    EXPECT_EQ(warnings.size(), 2u);
+    EXPECT_FALSE(f.store.node(id).has_value());
+    EXPECT_EQ(f.store.syncedBytes(), 0u);
+    EXPECT_EQ(f.fake.remoteCount(), 2u);
+
+    // Normal removal cleans up remote too.
+    std::string err2;
+    const auto id2 = f.engine->createFile(kRootId, "remove2.bin", &err2);
+    ASSERT_TRUE(f.engine->write(id2, 0, std::as_bytes(std::span(std::string_view("abc"))), &err2));
+    ASSERT_TRUE(f.engine->seal(id2, &err2));
+    ASSERT_TRUE(f.engine->waitForSync(id2, std::chrono::seconds(10)));
+    f.fake.failDeletes = false;
+    warnings.clear();
+    ASSERT_TRUE(f.engine->remove(id2, &warnings, &err2)) << err2;
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_FALSE(f.store.node(id2).has_value());
+    EXPECT_EQ(f.fake.remoteCount(), 2u);  // only the first file's two remain
+
+    std::string integrity;
+    EXPECT_TRUE(f.store.checkIntegrity(&integrity)) << integrity;
+}
+
+TEST(Engine, PendingFileSurvivesRestartAndCanBeReadAndSealed) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    const std::string data = f.payload(70 * 1024, 29);
+    std::int64_t id = 0;
+    {
+        f.start(cfg);
+        std::string err;
+        id = f.engine->createFile(kRootId, "pending.bin", &err);
+        ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+        f.engine->stop();
+    }
+    // Nothing was sealed, so the part file remains and the node is local.
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::LocalPending);
+    f.engine.reset();
+
+    auto engine2 = std::make_unique<StorageEngine>(f.store, f.fake);
+    std::string err;
+    ASSERT_TRUE(engine2->start(cfg, &err)) << err;
+    // Read straight from the surviving part file without writing first.
+    {
+        std::vector<std::byte> buf(data.size());
+        auto rr = engine2->read(id, 0, std::span<std::byte>(buf));
+        ASSERT_TRUE(rr.ok) << rr.error;
+        ASSERT_EQ(rr.bytesRead, data.size());
+        EXPECT_EQ(std::memcmp(buf.data(), data.data(), data.size()), 0);
+    }
+    // Sealing after restart uploads the pre-restart bytes.
+    ASSERT_TRUE(engine2->seal(id, &err)) << err;
+    ASSERT_TRUE(engine2->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    std::vector<std::byte> buf(data.size());
+    auto rr = engine2->read(id, 0, std::span<std::byte>(buf));
+    ASSERT_TRUE(rr.ok) << rr.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data(), data.size()), 0);
+    engine2->stop();
+}
+
+TEST(Engine, ReadsStillWorkAfterBlockSizeSettingChanges) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    const std::string data = f.payload(150 * 1024, 31);  // 3 blocks at 64 KiB
+    std::int64_t id = 0;
+    {
+        f.start(cfg);
+        std::string err;
+        id = f.engine->createFile(kRootId, "resized-blocks.bin", &err);
+        ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+        ASSERT_TRUE(f.engine->seal(id, &err));
+        ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+        f.engine.reset();
+    }
+    // Reopen with a different block size and a cold cache. Chunk records were
+    // written at 64 KiB; reads must locate them by offset, not by recomputing
+    // an index from the new setting.
+    cfg.blockSize = 128 * KiB;
+    cfg.segmentSize = 256 * KiB;
+    auto engine2 = std::make_unique<StorageEngine>(f.store, f.fake);
+    std::string err;
+    ASSERT_TRUE(engine2->start(cfg, &err)) << err;
+    const auto whole = readAll(*engine2, id, 0, data.size());
+    EXPECT_EQ(whole, data);
+    EXPECT_EQ(readAll(*engine2, id, 70 * 1024, 1000), data.substr(70 * 1024, 1000));
+    engine2->stop();
+}
+
+TEST(Engine, RejectsBadConfigurationAndMissingFiles) {
+    Fixture f;
+    StorageEngine engine(f.store, f.fake);
+    EngineConfig bad;
+    bad.stagingDir = f.staging;
+    bad.blockSize = 1000;
+    std::string err;
+    EXPECT_FALSE(engine.start(bad, &err));
+
+    bad = f.smallConfig();
+    bad.segmentSize = 64 * KiB;  // smaller than default block size
+    bad.blockSize = 256 * KiB;
+    EXPECT_FALSE(engine.start(bad, &err));
+
+    bad = f.smallConfig();
+    bad.uploadConcurrency = 0;
+    EXPECT_FALSE(engine.start(bad, &err));
+
+    bad = f.smallConfig();
+    bad.key = nyxo::security::MasterKey{};
+    EXPECT_FALSE(engine.start(bad, &err));
+
+    f.start(f.smallConfig());
+    EXPECT_FALSE(f.engine->seal(987654, &err));
+    EXPECT_FALSE(f.engine->setEndOfFile(987654, 10, &err));
+    const auto rr = f.engine->read(987654, 0, std::span<std::byte>());
+    EXPECT_FALSE(rr.ok);
+    EXPECT_FALSE(f.engine->write(987654, 0, std::as_bytes(std::span(std::string_view("x"))), &err));
+}
+
+TEST(Engine, EncryptsBlocksAtRestAndRejectsWrongKey) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.ramCacheBytes = 0;  // always read/decrypt from the (fake) remote
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "secret.txt", &err);
+    ASSERT_NE(id, 0);
+    // Highly repetitive plaintext: if encryption were skipped it would appear verbatim.
+    const std::string marker = "NYXO-PLAINTEXT-MARKER-0123456789";
+    std::string data;
+    while (data.size() < 150 * 1024) data += marker;
+    data.resize(150 * 1024);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+
+    {
+        std::lock_guard lock(f.fake.mu);
+        ASSERT_EQ(f.fake.remote.size(), 2u);
+        for (const auto& [fid, blob] : f.fake.remote) {
+            EXPECT_EQ(blob.find(marker), std::string::npos)
+                << "plaintext leaked into remote object " << fid;
+        }
+    }
+    // Remote object = plaintext length + envelope overhead per block (3 blocks).
+    const auto segs = f.store.segments(id);
+    ASSERT_EQ(segs.size(), 2u);
+    const auto chunks = f.store.chunksForNode(id);
+    ASSERT_EQ(chunks.size(), 3u);
+    for (const auto& s : segs) {
+        std::size_t blocks = 0;
+        for (const auto& c : chunks) {
+            if (c.segmentIndex == s.index) ++blocks;
+        }
+        std::lock_guard lock(f.fake.mu);
+        EXPECT_EQ(f.fake.remote.at(s.remoteFileId).size(), s.length + blocks * kBlockEnvelopeOverhead);
+    }
+    {
+        std::lock_guard lock(f.fake.mu);
+        EXPECT_EQ(f.fake.remote.at(segs[0].remoteFileId).substr(0, 4), "NXB1");
+    }
+    // Correct key still reads everything back (cache disabled => decrypt remote).
+    EXPECT_EQ(readAll(*f.engine, id, 0, data.size()), data);
+    f.engine->stop();
+    f.engine.reset();
+
+    // A different key cannot read the remote objects: AEAD fails, nothing is served.
+    auto wrongCfg = cfg;
+    wrongCfg.key = nyxo::security::MasterKey::generate();
+    auto wrongEngine = std::make_unique<StorageEngine>(f.store, f.fake);
+    ASSERT_TRUE(wrongEngine->start(wrongCfg, &err)) << err;
+    std::vector<std::byte> buf(4096);
+    const auto bad = wrongEngine->read(id, 0, std::span<std::byte>(buf));
+    EXPECT_FALSE(bad.ok);
+    EXPECT_TRUE(bad.integrityFailure);
+    EXPECT_NE(bad.error.find("integrity"), std::string::npos) << bad.error;
+    wrongEngine->stop();
+
+    // Same key after restart reads fine.
+    auto okEngine = std::make_unique<StorageEngine>(f.store, f.fake);
+    ASSERT_TRUE(okEngine->start(cfg, &err)) << err;
+    EXPECT_EQ(readAll(*okEngine, id, 0, data.size()), data);
+    okEngine->stop();
+}
+
+TEST(Engine, StagedSealedSegmentIsEncryptedOnDiskAndReadableBeforeUpload) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadConcurrency = 1;
+    f.start(cfg);
+    f.fake.setDefer(true);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "staged.bin", &err);
+    const std::string marker = "STAGED-PLAINTEXT-MARKER-0123456789";
+    std::string data;
+    while (data.size() < 70 * 1024) data += marker;
+    data.resize(70 * 1024);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+
+    // Wait until the worker picked the segment up and got Cancelled (deferred).
+    ASSERT_TRUE(waitFor([&] {
+        auto s = f.store.segment(id, 0);
+        return s && s->state == SegmentState::Uploading;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const auto seg = *f.store.segment(id, 0);
+    {
+        std::ifstream in(seg.stagingPath, std::ios::binary);
+        ASSERT_TRUE(in.good());
+        std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(raw.find(marker), std::string::npos);
+        EXPECT_EQ(raw.substr(0, 4), "NXB1");
+        EXPECT_EQ(raw.size(), data.size() + 2 * kBlockEnvelopeOverhead);
+    }
+    // The pending upload's bytes are still readable: the local staging
+    // envelope is decrypted and hash-verified on read.
+    EXPECT_EQ(readAll(*f.engine, id, 10, data.size() - 20), data.substr(10, data.size() - 20));
+    EXPECT_EQ(readAll(*f.engine, id, 64 * 1024 - 5, 10), data.substr(64 * 1024 - 5, 10));
+    EXPECT_EQ(f.fake.remoteCount(), 0u);
+}
+
+// A failed upload must never lose the user's bytes. This is the "user went
+// offline while copying" case: the upload gives up, the machine is restarted,
+// and the data is still there and still recoverable.
+TEST(Engine, FailedUploadIsRetriedAfterRestartWithoutDataLoss) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadRetries = 1;
+    cfg.uploadConcurrency = 1;
+    const std::string data = f.payload(90 * 1024, 23);
+    std::int64_t id = 0;
+    std::string stagedPath;
+    {
+        f.start(cfg);
+        std::string err;
+        id = f.engine->createFile(kRootId, "offline.bin", &err);
+        ASSERT_NE(id, 0);
+        ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+        f.fake.failNextUploads.store(100);
+        ASSERT_TRUE(f.engine->seal(id, &err));
+        EXPECT_FALSE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+        ASSERT_EQ(f.store.node(id)->sync, SyncState::Failed);
+        const auto seg = *f.store.segment(id, 0);
+        ASSERT_EQ(seg.state, SegmentState::Failed);
+        stagedPath = seg.stagingPath;
+        // The bytes still exist on this machine. The staging file is padded to
+        // the block size, so it is at least as large as the payload.
+        ASSERT_TRUE(std::filesystem::exists(stagedPath));
+        ASSERT_GE(std::filesystem::file_size(stagedPath), data.size());
+        f.engine->stop();
+    }
+
+    // Restart with the network back: recover() must re-queue the failed segment.
+    f.fake.failNextUploads.store(0);
+    auto engine2 = std::make_unique<StorageEngine>(f.store, f.fake);
+    std::string err;
+    ASSERT_TRUE(engine2->start(cfg, &err)) << err;
+    ASSERT_TRUE(engine2->waitForSync(id, std::chrono::seconds(10)));
+
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.store.segment(id, 0)->state, SegmentState::Confirmed);
+    EXPECT_FALSE(std::filesystem::exists(stagedPath));  // cleaned up only once safe
+
+    std::vector<std::byte> buf(data.size());
+    auto rr = engine2->read(id, 0, std::span<std::byte>(buf.data(), buf.size()));
+    ASSERT_TRUE(rr.ok) << rr.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data(), data.size()), 0);
+    engine2->stop();
+}
+
+// The same guarantee through the explicit retry entry point, without a restart.
+TEST(Engine, RetryFailedRequeuesStagedSegments) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadRetries = 1;
+    cfg.uploadConcurrency = 1;
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "retry-manual.bin", &err);
+    const std::string data = f.payload(70 * 1024, 29);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+    f.fake.failNextUploads.store(100);
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_FALSE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    ASSERT_EQ(f.store.node(id)->sync, SyncState::Failed);
+
+    // Nothing is requeued while the staging file is still the only copy but the
+    // upload is still failing.
+    f.fake.failNextUploads.store(0);
+    const std::size_t requeued = f.engine->retryFailed(&err);
+    EXPECT_GE(requeued, 1u);
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+
+    std::vector<std::byte> buf(data.size());
+    auto rr = f.engine->read(id, 0, std::span<std::byte>(buf.data(), buf.size()));
+    ASSERT_TRUE(rr.ok) << rr.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data(), data.size()), 0);
+}
+
+// Regression: a write that arrives at a lower offset after a higher offset was
+// already written must not shrink the file. Windows dispatches concurrent
+// Writes, and the old code called setEndOfFile(offset+len) after every write,
+// so the trailing data was discarded. That truncated every file above 64 KiB
+// written through the mounted drive (a plain `cat big > N:\out` came back short).
+TEST(Engine, WriteAtLowerOffsetAfterHigherOffsetNeverShrinksFile) {
+    Fixture f;
+    auto cfg = f.smallConfig();   // 64 KiB blocks, 128 KiB segments
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "out-of-order.bin", &err);
+    ASSERT_NE(id, 0);
+    ASSERT_TRUE(f.engine->setEndOfFile(id, 0, &err)) << err;
+
+    const std::string tail = f.payload(200 * 1024, 11);   // whole content
+    // Write the high half first, exactly like two overlapping kernel writes.
+    ASSERT_TRUE(f.engine->write(id, 100 * 1024,
+                                std::as_bytes(std::span(tail).subspan(100 * 1024)), &err)) << err;
+    // Then the low half. The file must still report 200 KiB afterwards.
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(tail).subspan(0, 100 * 1024)),
+                                &err)) << err;
+
+    const auto node = f.store.node(id);
+    ASSERT_TRUE(node.has_value());
+    EXPECT_EQ(node->size, tail.size());
+
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(readAll(*f.engine, id, 0, tail.size()), tail);
+}
+
+// Regression: every in-place editor saves by opening the existing file,
+// truncating it (SetFileSize 0) and writing the new body. Both setEndOfFile and
+// write used to refuse a file that had already been uploaded ("modifying a
+// synchronized file is not supported yet"), so the first Notepad save worked
+// and every later save failed - which Notepad reported as needing a new
+// location even though the document already had one. Re-saving a synced file
+// must re-stage its content and accept the new generation.
+TEST(Engine, InPlaceSaveOfSyncedFileKeepsWorking) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "notes.txt", &err);
+    ASSERT_NE(id, 0);
+
+    const std::string first = "hello world";
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(first)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    ASSERT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(readAll(*f.engine, id, 0, first.size()), first);
+
+    // Second save: truncate to 0 (as every editor does), then write a new body.
+    ASSERT_TRUE(f.engine->setEndOfFile(id, 0, &err)) << err;
+    EXPECT_EQ(f.store.node(id)->size, 0U);
+    const std::string second = "edited content that is longer than before";
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(second)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.store.node(id)->size, second.size());
+    EXPECT_EQ(readAll(*f.engine, id, 0, second.size()), second);
+
+    // Third save, without truncating to 0 first: an overwrite from a lower
+    // offset must not be refused either.
+    const std::string third = "third generation";
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(third)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(readAll(*f.engine, id, 0, third.size()), third);
+}
+
+// Growing a synced file through SetFileSize (append-style save) must also work.
+TEST(Engine, SetFileSizeOnSyncedFileReopensForEdit) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "grow.bin", &err);
+    ASSERT_NE(id, 0);
+
+    const std::string small = f.payload(1000, 2);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(small)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    ASSERT_EQ(f.store.node(id)->sync, SyncState::Synced);
+
+    const std::string grown = f.payload(5000, 4);
+    ASSERT_TRUE(f.engine->setEndOfFile(id, grown.size(), &err)) << err;
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(grown)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.store.node(id)->size, grown.size());
+    EXPECT_EQ(readAll(*f.engine, id, 0, grown.size()), grown);
+}
+
+// Regression: Windows uses FILE_OVERWRITE for "copy over an existing file".
+// That path used to call setEndOfFile, which refuses an already-Synced node, so
+// every overwrite failed with STATUS_ACCESS_DENIED ("Permission denied") and the
+// copy stopped at 128 KiB. Overwriting must replace the content and re-upload.
+TEST(Engine, OverwriteOfSyncedFileReplacesContentAndReuploads) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    f.start(cfg);
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "replace-me.dll", &err);
+    ASSERT_NE(id, 0);
+
+    const std::string first = f.payload(300 * 1024, 3);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(first)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    ASSERT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    const std::uint64_t objectsAfterFirst = f.fake.remoteCount();
+
+    // A second, larger generation overwrites the file in place.
+    const std::string second = f.payload(500 * 1024, 9);
+    ASSERT_TRUE(f.engine->truncateForOverwrite(id, second.size(), &err)) << err;
+    ASSERT_EQ(f.store.node(id)->sync, SyncState::LocalPending);
+    EXPECT_TRUE(f.store.segments(id).empty());
+
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(second)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+
+    const auto node = f.store.node(id);
+    ASSERT_TRUE(node.has_value());
+    EXPECT_EQ(node->sync, SyncState::Synced);
+    EXPECT_EQ(node->size, second.size());
+    EXPECT_EQ(node->hash, nyxo::security::sha256Hex(second));
+    EXPECT_EQ(readAll(*f.engine, id, 0, second.size()), second);
+    // The replacement was actually uploaded, not served from the old objects.
+    EXPECT_GT(f.fake.remoteCount(), objectsAfterFirst);
+}
