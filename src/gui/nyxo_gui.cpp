@@ -12,6 +12,8 @@
 #include "application_controller.h"
 #include "nyxo_auth_window.h"
 
+#include "nyxo/app/prerequisite_gate.h"
+
 #include <windows.h>
 
 #include <QApplication>
@@ -910,6 +912,31 @@ int runGui(int argc, char** argv) {
     app.setApplicationVersion(QString::fromStdString(
         std::string(nyxo::versionString())));
     app.setOrganizationName(QStringLiteral("NYXO"));
+
+    // Before anything else: is this PC able to run the drive at all?
+    //
+    // A complete machine shows nothing here and continues straight into the
+    // window. A machine missing the Visual C++ runtime or the WinFsp driver
+    // gets one dialog that names what is absent and installs it, because the
+    // alternative is a window whose Mount button fails forever with an error
+    // the user cannot act on.
+    //
+    // Checked before controller.initialize() on purpose: initialization touches
+    // TDLib and the key store, and reporting "cannot start" from those while
+    // the real cause is a missing driver would send the user in the wrong
+    // direction.
+    // --prerequisite-preview renders the "missing" screen and exits, so the
+    // screen a fresh PC sees can be reviewed on a machine that is complete.
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--prerequisite-preview") {
+            const std::string shot = (i + 1 < argc) ? argv[i + 1] : std::string();
+            return nyxo::app::runPrerequisiteGatePreview(shot) ? 0 : 1;
+        }
+    }
+
+    if (!nyxo::app::runPrerequisiteGate()) {
+        return 1;
+    }
 
     nyxo::ApplicationController controller;
     std::string error;

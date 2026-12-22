@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 
+#include "nyxo/app/prerequisites.h"
+#include "nyxo/filesystem/winfsp_fs.h"
 #include "nyxo/version.h"
 
 // Single-binary integration: nyxo.exe dispatches here (see src/app/main.cpp).
@@ -33,13 +35,38 @@ int runService(int argc, char** argv) {
                 std::string(nyxo::versionString()).c_str());
     std::printf("Virtual namespace capacity: %llu bytes (1 PB display limit, not guaranteed storage)\n",
                 static_cast<unsigned long long>(nyxo::kMaxVirtualCapacity));
-#ifdef NYXO_WITH_WINSFSP
-    std::printf("WinFsp filesystem adapter: compiled in\n");
-#else
-    std::printf("Drive mount (N:): NOT AVAILABLE in this build.\n"
-                "  The WinFsp filesystem adapter is not compiled and the WinFsp driver\n"
-                "  is not installed on this machine (requires administrator rights).\n");
-#endif
+    // Ask the adapter itself rather than a compile-time macro: this line used
+    // to sit behind NYXO_WITH_WINSFSP, which nothing ever defined, so a build
+    // that could mount perfectly well still printed "NOT AVAILABLE". A
+    // capability report must come from the object that performs the work.
+    const bool haveFsp = filesystem::winfspAvailable();
+    std::printf("WinFsp filesystem adapter: %s\n", haveFsp ? "available" : "NOT available");
+    if (!haveFsp) {
+        std::printf("  Drive mount (N:) needs the WinFsp driver; start the app normally and\n"
+                    "  it offers to install what is missing before the window opens.\n");
+    }
+    // Same detection the GUI gate uses, so a report from the field can be
+    // compared against what this machine actually has.
+    {
+        const auto prerequisites = detectPrerequisites();
+        std::printf("System requirements: %s\n", summarise(prerequisites).c_str());
+        for (const auto& p : prerequisites) {
+            const char* state = "unknown";
+            switch (p.state) {
+            case PrerequisiteState::Satisfied: state = "OK"; break;
+            case PrerequisiteState::Missing: state = "MISSING"; break;
+            case PrerequisiteState::Outdated: state = "OUTDATED"; break;
+            case PrerequisiteState::Unknown: state = "unknown"; break;
+            }
+            std::printf("  [%-8s] %-40s %s\n", state, p.name.c_str(), p.detail.c_str());
+            if ((p.state == PrerequisiteState::Missing ||
+                 p.state == PrerequisiteState::Outdated) &&
+                !p.downloadUrl.empty()) {
+                std::printf("             install from: %s\n", p.downloadUrl.c_str());
+            }
+        }
+    }
+
     std::printf("Available tools in this build tree:\n"
 #ifdef NYXO_MONOLITH
                 "  nyxo service                   this report\n"

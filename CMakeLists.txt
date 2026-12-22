@@ -41,13 +41,13 @@ endif()
 file(GLOB_RECURSE NYXO_CORE_SRC CONFIGURE_DEPENDS
     src/core/*.cpp src/metadata/*.cpp src/cache/*.cpp
     src/storage/*.cpp src/transfer/*.cpp src/security/*.cpp
-    src/performance/*.cpp src/app/settings.cpp)
+    src/performance/*.cpp src/app/settings.cpp src/app/prerequisites.cpp)
 add_library(nyxo_core STATIC ${NYXO_CORE_SRC})
 nyxo_warnings(nyxo_core)
 target_include_directories(nyxo_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(nyxo_core PUBLIC nyxo_sqlite bcrypt crypt32)
+target_link_libraries(nyxo_core PUBLIC nyxo_sqlite bcrypt crypt32 advapi32 version winhttp shell32)
 target_compile_definitions(nyxo_core PUBLIC
     NYXO_VIRTUAL_CAPACITY_DEFAULT=1000000000000000ULL)
 

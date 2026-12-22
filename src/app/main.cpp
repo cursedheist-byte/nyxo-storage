@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <utility>
 
 #include "nyxo/version.h"
@@ -76,11 +77,22 @@ int openGui(int argc, char** argv) {
     // Detach from any console the user owns so launching the desktop app does
     // not leave a terminal open behind the window.
     FreeConsole();
-    // Present a clean argv to Qt: just the program name, so subcommand tokens
-    // such as "gui" are not mistaken for options.
-    char* clean[] = {argv[0], nullptr};
-    (void)argc;
-    return nyxo::app::runGui(1, clean);
+    // Present a clean argv to Qt: just the program name plus any switches the
+    // GUI itself understands, so subcommand tokens such as "gui" are not
+    // mistaken for options but `--prerequisite-preview <path>` still arrives.
+    std::vector<char*> clean;
+    clean.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--prerequisite-preview") {
+            clean.push_back(argv[i]);
+            if (i + 1 < argc && argv[i + 1][0] != '-') clean.push_back(argv[++i]);
+        } else if (arg == "--layout-check" || arg == "--layout-check-min") {
+            clean.push_back(argv[i]);
+        }
+    }
+    clean.push_back(nullptr);
+    return nyxo::app::runGui(static_cast<int>(clean.size()) - 1, clean.data());
 #else
     (void)argc;
     (void)argv;
@@ -124,6 +136,16 @@ int main(int argc, char** argv) {
         return 3;
 #endif
     }
+
+#ifdef NYXO_WITH_QT
+    if (cmd == "prerequisite-preview") {
+        // Keep the console: the point is to report the screenshot path and the
+        // exit status, like layout-check.
+        char* preview[] = {argv[0], const_cast<char*>("--prerequisite-preview"),
+                           argc > 2 ? argv[2] : const_cast<char*>(""), nullptr};
+        return nyxo::app::runGui(argc > 2 ? 3 : 2, preview);
+    }
+#endif
 
     const auto [subArgc, subArgv] = shift(argc, argv);
     if (cmd == "ctl") return nyxo::app::runCtl(subArgc, subArgv);
