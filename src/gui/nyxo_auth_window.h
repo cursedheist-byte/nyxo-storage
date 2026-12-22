@@ -42,6 +42,8 @@ private:
     QLabel* hintLabel = nullptr;
     QLabel* errorLabel = nullptr;
     QLineEdit* input = nullptr;
+    // Second field, used only for the registration step (first + last name).
+    QLineEdit* input2 = nullptr;
     QPushButton* submitButton = nullptr;
     QPushButton* resendButton = nullptr;
     QPushButton* cancelButton = nullptr;

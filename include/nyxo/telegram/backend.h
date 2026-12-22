@@ -129,6 +129,13 @@ public:
     virtual bool submitPhoneNumber(std::string_view phone) = 0;
     virtual bool submitCode(std::string_view code) = 0;
     virtual bool submitPassword(std::string_view password) = 0;
+    // Only valid on authorizationStateWaitRegistration: creates the account for
+    // a phone number that has never used Telegram.
+    virtual bool registerUser(std::string_view firstName,
+                              std::string_view lastName) = 0;
+    // Only valid on authorizationStateWaitEmailAddress / WaitEmailCode.
+    virtual bool submitEmail(std::string_view email) = 0;
+    virtual bool submitEmailCode(std::string_view code) = 0;
     virtual bool resendCode() = 0;
     virtual void requestQrLogin() = 0;  // link becomes available via qrLink()
     virtual std::string qrLink() const = 0;

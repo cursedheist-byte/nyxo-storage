@@ -27,6 +27,9 @@ public:
     bool submitPhoneNumber(std::string_view phone) override;
     bool submitCode(std::string_view code) override;
     bool submitPassword(std::string_view password) override;
+    bool registerUser(std::string_view firstName, std::string_view lastName) override;
+    bool submitEmail(std::string_view email) override;
+    bool submitEmailCode(std::string_view code) override;
     bool resendCode() override;
     void requestQrLogin() override;
     std::string qrLink() const override;

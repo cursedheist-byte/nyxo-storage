@@ -66,6 +66,9 @@ public:
     bool submitPhoneNumber(std::string_view) override { return false; }
     bool submitCode(std::string_view) override { return false; }
     bool submitPassword(std::string_view) override { return false; }
+    bool registerUser(std::string_view, std::string_view) override { return false; }
+    bool submitEmail(std::string_view) override { return false; }
+    bool submitEmailCode(std::string_view) override { return false; }
     bool resendCode() override { return false; }
     void requestQrLogin() override {}
     std::string qrLink() const override { return {}; }

@@ -101,6 +101,13 @@ public:
     bool submitPhoneNumber(std::string_view phone, std::string* error);
     bool submitCode(std::string_view code, std::string* error);
     bool submitPassword(std::string_view password, std::string* error);
+    // Only valid when Telegram asks for a name (authorizationStateWaitRegistration).
+    bool registerUser(std::string_view firstName, std::string_view lastName,
+                      std::string* error);
+    bool submitEmail(std::string_view email, std::string* error);
+    bool submitEmailCode(std::string_view code, std::string* error);
+    // Asks Telegram to send a fresh login code; used by the "Resend code" button.
+    bool resendCode(std::string* error);
     bool logOutTelegram(std::string* error);
     bool telegramAuthorized() const;
 

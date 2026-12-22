@@ -628,6 +628,51 @@ bool TdlibClient::submitPassword(std::string_view password) {
     return true;
 }
 
+bool TdlibClient::registerUser(std::string_view firstName, std::string_view lastName) {
+    if (impl_->client == nullptr) return false;
+    // Only legal while TDLib is waiting for a name; sending it in any other
+    // state is rejected with 400 and would look like a credentials failure.
+    if (impl_->authState != AuthState::WaitRegistration) {
+        std::lock_guard lock(impl_->mu);
+        impl_->lastError = "registration is not expected in the current state";
+        return false;
+    }
+    const json resp = impl_->request(json{{"@type", "registerUser"},
+                                          {"first_name", std::string(firstName)},
+                                          {"last_name", std::string(lastName)}});
+    if (!impl_->isOk(resp)) {
+        impl_->fail(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdlibClient::submitEmail(std::string_view email) {
+    if (impl_->client == nullptr) return false;
+    // setAuthenticationEmailAddress only answers this state; using
+    // checkAuthenticationEmailCode here (as the GUI used to) is a different
+    // request and Telegram rejects it.
+    const json resp = impl_->request(json{{"@type", "setAuthenticationEmailAddress"},
+                                          {"email_address", std::string(email)}});
+    if (!impl_->isOk(resp)) {
+        impl_->fail(resp);
+        return false;
+    }
+    return true;
+}
+
+bool TdlibClient::submitEmailCode(std::string_view code) {
+    if (impl_->client == nullptr) return false;
+    const json resp = impl_->request(json{{"@type", "checkAuthenticationEmailCode"},
+                                          {"code", {{"@type", "emailAddressAuthenticationCode"},
+                                                     {"code", std::string(code)}}}});
+    if (!impl_->isOk(resp)) {
+        impl_->fail(resp);
+        return false;
+    }
+    return true;
+}
+
 bool TdlibClient::resendCode() {
     if (impl_->client == nullptr) return false;
     const json resp = impl_->request(json{

@@ -121,3 +121,45 @@ TEST(AuthState, FailureAndReset) {
     EXPECT_EQ(m.state(), AuthState::Uninitialized);
     EXPECT_TRUE(m.lastError().empty());
 }
+
+// A phone number without a Telegram account puts TDLib into
+// authorizationStateWaitRegistration, where the only way forward is a
+// firstName/lastName payload. The GUI used to offer no input at all for that
+// state, so a new user could never finish signing in.
+TEST(AuthState, RegistrationIsASubmittablePrompt) {
+    AuthStateMachine m;
+    m.applyObservedState(AuthState::WaitRegistration);
+    EXPECT_EQ(m.prompt(), AuthPrompt::Registration);
+    // It must be treated as a step that collects input, not a passive
+    // "wait for something" screen.
+    EXPECT_NE(m.prompt(), AuthPrompt::None);
+
+    const auto ok = m.submitRegistration("Ada", "Lovelace");
+    EXPECT_TRUE(ok.accepted) << ok.error;
+
+    // TDLib is authoritative and will move on by itself; a second submit
+    // before it answers must be refused rather than sent twice.
+    EXPECT_FALSE(m.submitRegistration("Ada", "Lovelace").accepted);
+
+    m.applyObservedState(AuthState::WaitCode);
+    EXPECT_EQ(m.prompt(), AuthPrompt::Code);
+}
+
+TEST(AuthState, RegistrationRequiresFirstName) {
+    AuthStateMachine m;
+    m.applyObservedState(AuthState::WaitRegistration);
+    EXPECT_FALSE(m.submitRegistration("", "").accepted);
+    // A last name is optional on Telegram, a first name is not.
+    EXPECT_TRUE(m.submitRegistration("Ada", "").accepted);
+}
+
+// Submitting a step in the wrong state must be refused, so a stale dialog can
+// never send a registration for an account that already exists.
+TEST(AuthState, RegistrationRefusedOutsideRegistrationState) {
+    AuthStateMachine m;
+    m.applyObservedState(AuthState::WaitCode);
+    EXPECT_FALSE(m.submitRegistration("Ada", "Lovelace").accepted);
+    EXPECT_FALSE(m.submitEmailCode("12345").accepted);
+    m.applyObservedState(AuthState::WaitEmailCode);
+    EXPECT_TRUE(m.submitEmailCode("12345").accepted);
+}

@@ -389,6 +389,60 @@ bool ApplicationController::submitPassword(std::string_view password, std::strin
     return true;
 }
 
+bool ApplicationController::registerUser(std::string_view firstName,
+                                        std::string_view lastName,
+                                        std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    if (!impl_->backendStarted) {
+        if (error) *error = "Telegram is not available in this session.";
+        return false;
+    }
+    if (!impl_->client.registerUser(firstName, lastName)) {
+        if (error) *error = impl_->client.lastError();
+        return false;
+    }
+    return true;
+}
+
+bool ApplicationController::submitEmail(std::string_view email, std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    if (!impl_->backendStarted) {
+        if (error) *error = "Telegram is not available in this session.";
+        return false;
+    }
+    if (!impl_->client.submitEmail(email)) {
+        if (error) *error = impl_->client.lastError();
+        return false;
+    }
+    return true;
+}
+
+bool ApplicationController::submitEmailCode(std::string_view code, std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    if (!impl_->backendStarted) {
+        if (error) *error = "Telegram is not available in this session.";
+        return false;
+    }
+    if (!impl_->client.submitEmailCode(code)) {
+        if (error) *error = impl_->client.lastError();
+        return false;
+    }
+    return true;
+}
+
+bool ApplicationController::resendCode(std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    if (!impl_->backendStarted) {
+        if (error) *error = "Telegram is not available in this session.";
+        return false;
+    }
+    if (!impl_->client.resendCode()) {
+        if (error) *error = impl_->client.lastError();
+        return false;
+    }
+    return true;
+}
+
 bool ApplicationController::logOutTelegram(std::string* error) {
     std::lock_guard<std::mutex> g(impl_->mu);
     if (!impl_->backendStarted) {

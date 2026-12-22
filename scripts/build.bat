@@ -32,7 +32,11 @@ cmake -S "%NYXO_ROOT%" -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
       -DNYXO_ENABLE_WINSFSP=ON ^
       %NYXO_QT_ARG%
 if errorlevel 1 exit /b 1
-cmake --build "%BUILD_DIR%"
+rem Each nlohmann/TDLib translation unit needs well over a gigabyte, so the
+rem default one-process-per-core build dies with "compiler is out of heap space"
+rem on 8 GB machines. Default to two jobs and let NYXO_JOBS override it.
+if not defined NYXO_JOBS set NYXO_JOBS=2
+cmake --build "%BUILD_DIR%" -- -j %NYXO_JOBS%
 if errorlevel 1 exit /b 1
 
 rem Copy the Qt runtime next to the executable so it runs without a Qt install.

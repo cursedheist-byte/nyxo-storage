@@ -54,7 +54,8 @@ QString promptHint(telegram::AuthState state) {
         case AuthPrompt::EmailCode:
             return QStringLiteral("Enter the code Telegram emailed you.");
         case AuthPrompt::Registration:
-            return QStringLiteral("This number has no account yet.");
+            return QStringLiteral("This number has no Telegram account yet. Enter your "
+                                  "first name, then your last name, to create one.");
         case AuthPrompt::InternalError:
             return QStringLiteral("Telegram reported a problem. Close and retry.");
         case AuthPrompt::None:
@@ -71,10 +72,29 @@ bool needsTextEntry(telegram::AuthState state) {
         case AuthPrompt::Password:
         case AuthPrompt::EmailAddress:
         case AuthPrompt::EmailCode:
+        case AuthPrompt::Registration:
             return true;
         default:
             return false;
     }
+}
+
+// What the single-input box should say it wants, per step.
+QString defaultPlaceholder(telegram::AuthState state) {
+    using namespace nyxo::telegram;
+    switch (promptFor(state)) {
+        case AuthPrompt::PhoneNumber: return QStringLiteral("+15551234567");
+        case AuthPrompt::Code: return QStringLiteral("12345");
+        case AuthPrompt::Password: return QStringLiteral("Password");
+        case AuthPrompt::EmailAddress: return QStringLiteral("you@example.com");
+        case AuthPrompt::EmailCode: return QStringLiteral("12345");
+        case AuthPrompt::Registration:
+        case AuthPrompt::OtherDevice:
+        case AuthPrompt::InternalError:
+        case AuthPrompt::None:
+            return QString();
+    }
+    return QString();
 }
 
 bool isPasswordField(telegram::AuthState state) {
@@ -128,6 +148,11 @@ NyxoAuthDialog::NyxoAuthDialog(ApplicationController& controller, QWidget* paren
     input->setPlaceholderText(QStringLiteral("+15551234567"));
     layout->addWidget(input);
 
+    input2 = new QLineEdit(this);
+    input2->setPlaceholderText(QStringLiteral("Last name (optional)"));
+    input2->setVisible(false);
+    layout->addWidget(input2);
+
     errorLabel = new QLabel(this);
     errorLabel->setWordWrap(true);
     errorLabel->setStyleSheet(QStringLiteral("color: #ff6961; font-weight: 500;"));
@@ -151,6 +176,7 @@ NyxoAuthDialog::NyxoAuthDialog(ApplicationController& controller, QWidget* paren
     connect(cancelButton, &QPushButton::clicked, this, &QDialog::reject);
     connect(resendButton, &QPushButton::clicked, this, &NyxoAuthDialog::onResend);
     connect(input, &QLineEdit::returnPressed, this, &NyxoAuthDialog::onSubmit);
+    connect(input2, &QLineEdit::returnPressed, this, &NyxoAuthDialog::onSubmit);
 
     connect(&pollTimer_, &QTimer::timeout, this, &NyxoAuthDialog::refresh);
     pollTimer_.setInterval(500);
@@ -188,8 +214,18 @@ void NyxoAuthDialog::refresh() {
         errorLabel->clear();
         input->clear();
         const bool entry = needsTextEntry(state);
+        const bool registration =
+            promptFor(state) == telegram::AuthPrompt::Registration;
         input->setVisible(entry);
         input->setEchoMode(isPasswordField(state) ? QLineEdit::Password : QLineEdit::Normal);
+        // TDLib's registerUser takes a first and a last name, so the
+        // registration step needs a second box; every other step needs one.
+        input2->setVisible(registration);
+        input2->clear();
+        if (entry) {
+            input->setPlaceholderText(registration ? QStringLiteral("First name")
+                                                  : defaultPlaceholder(state));
+        }
         submitButton->setVisible(entry);
         resendButton->setVisible(promptFor(state) == telegram::AuthPrompt::Code);
     }
@@ -219,7 +255,18 @@ void NyxoAuthDialog::onSubmit() {
             ok = controller_.submitPassword(text, &error);
             break;
         case telegram::AuthPrompt::EmailCode:
-            ok = controller_.submitCode(text, &error);
+            // checkAuthenticationCode is for phone codes only; Telegram's
+            // emailed code needs checkAuthenticationEmailCode.
+            ok = controller_.submitEmailCode(text, &error);
+            break;
+        case telegram::AuthPrompt::EmailAddress:
+            ok = controller_.submitEmail(text, &error);
+            break;
+        case telegram::AuthPrompt::Registration:
+            // A brand-new number: TDLib stages a firstName/lastName payload
+            // instead of a code. Without this the "Create account" screen had
+            // no way to submit and a new user could never finish signing in.
+            ok = controller_.registerUser(text, input2->text().toStdString(), &error);
             break;
         default:
             error = "This step cannot be submitted from here.";
@@ -232,16 +279,24 @@ void NyxoAuthDialog::onSubmit() {
         return;
     }
     input->clear();
+    input2->clear();
     errorLabel->clear();
     // The poll timer advances the UI when TDLib reports the next state.
 }
 
 void NyxoAuthDialog::onResend() {
     std::string error;
-    if (!controller_.submitCode(std::string{}, &error)) {
-        // Resend is best-effort; TDLib re-requests the code on its own.
+    // This used to call submitCode("") -- a checkAuthenticationCode with an
+    // empty code, which Telegram rejects outright -- and then unconditionally
+    // print "Requested a new code", so the button never sent a code and always
+    // claimed success.
+    if (!controller_.resendCode(&error)) {
+        showError(QString::fromStdString(
+            error.empty() ? "Telegram could not resend the code." : error));
+        return;
     }
-    errorLabel->setText(QStringLiteral("Requested a new code from Telegram."));
+    errorLabel->setStyleSheet(QString());  // back to the muted hint colour
+    errorLabel->setText(QStringLiteral("A new code has been requested from Telegram."));
 }
 
 void NyxoAuthDialog::showError(const QString& message) {

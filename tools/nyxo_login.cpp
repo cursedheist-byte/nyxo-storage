@@ -87,6 +87,16 @@ int probe(TdlibClient& client) {
             lastConn = conn;
         }
         if (conn == ConnectionState::Ready) sawNetwork = true;
+        if (auth == AuthState::Ready) {
+            // Already signed in -- the normal case once the drive has been used
+            // once. This used to fall through to the 90-second timeout and
+            // print "PROBE TIMEOUT", which reads like a failure when the
+            // session is in fact fully authorized.
+            const AccountInfo acc = client.account();
+            std::cout << "PROBE OK: already authorized as \"" << acc.displayName << "\" (user "
+                      << acc.userId << ")." << std::endl;
+            return 0;
+        }
         if (auth == AuthState::WaitPhoneNumber && sawNetwork) {
             std::cout << "PROBE OK: TDLib reached Telegram with the configured credentials and is "
                          "waiting for the owner's phone number."
@@ -299,6 +309,47 @@ int runLogin(int argc, char** argv) {
                 } else {
                     std::cout << "  rejected: " << client.lastError() << std::endl;
                 }
+                break;
+            }
+            case AuthState::WaitRegistration: {
+                // A phone number that has never used Telegram. Without this
+                // case the loop fell through to `default` and spun for the
+                // full 15-minute deadline with no prompt at all.
+                std::cout << "  This number has no Telegram account." << std::endl;
+                const std::string first = readLine("First name: ");
+                if (first.empty()) break;
+                const std::string last = readLine("Last name (optional): ");
+                if (client.registerUser(first, last)) {
+                    std::cout << "  account created; waiting for Telegram..." << std::endl;
+                } else {
+                    std::cout << "  rejected: " << client.lastError() << std::endl;
+                }
+                break;
+            }
+            case AuthState::WaitEmailAddress: {
+                const std::string email = readLine("Recovery email: ");
+                if (email.empty()) break;
+                if (client.submitEmail(email)) {
+                    std::cout << "  email submitted; waiting..." << std::endl;
+                } else {
+                    std::cout << "  rejected: " << client.lastError() << std::endl;
+                }
+                break;
+            }
+            case AuthState::WaitEmailCode: {
+                const std::string code = readLine("Code Telegram emailed you: ");
+                if (code.empty()) break;
+                if (client.submitEmailCode(code)) {
+                    std::cout << "  email code accepted; waiting..." << std::endl;
+                } else {
+                    std::cout << "  rejected: " << client.lastError() << std::endl;
+                }
+                break;
+            }
+            case AuthState::WaitOtherDeviceConfirmation: {
+                std::cout << "  Confirm this sign-in in your Telegram app on another device."
+                          << std::endl;
+                std::this_thread::sleep_for(1s);
                 break;
             }
             case AuthState::WaitPassword: {
