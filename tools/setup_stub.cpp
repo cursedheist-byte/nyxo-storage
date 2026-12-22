@@ -59,14 +59,6 @@ void logLine(const wchar_t* fmt, ...) {
     }
 }
 
-std::wstring exeDir() {
-    wchar_t path[MAX_PATH * 4]{};
-    GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
-    std::wstring s(path);
-    const size_t cut = s.find_last_of(L"\\/");
-    return cut == std::wstring::npos ? s : s.substr(0, cut);
-}
-
 std::wstring localAppData() {
     PWSTR raw = nullptr;
     std::wstring out;
@@ -93,10 +85,6 @@ struct Entry {
 };
 
 bool loadPayload(std::vector<char>& image) {
-    const std::wstring exe = exeDir();
-    const std::wstring self = exe + L"\\";
-    (void)self;
-
     wchar_t path[MAX_PATH * 4]{};
     GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
     FILE* f = nullptr;
@@ -229,17 +217,6 @@ bool writeFileAtomic(const std::wstring& path, const std::vector<char>& data) {
 void killRunningApp() {
     // Replace-in-place fails while the old copy is memory-mapped, and an
     // "upgrade" that leaves the old binary behind is worse than a restart.
-    wchar_t self[MAX_PATH * 4]{};
-    GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
-    std::wstring target = exeDir();
-    const size_t cut = target.find_last_of(L"\\/");
-    if (cut != std::wstring::npos) target = target.substr(0, cut);
-    // The payload lives in the setup's own (temporary) folder, so the install
-    // location is the fixed per-user one, not the folder of self.
-    (void)self;
-
-    // Taskkill would need a child process; terminate by name through the
-    // toolhelp snapshot instead.
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W pe{};

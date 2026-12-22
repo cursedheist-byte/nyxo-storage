@@ -13,8 +13,8 @@ rem ---------------------------------------------------------------------------
 setlocal EnableDelayedExpansion
 
 set ROOT=%~dp0..
-rem IExpress rejects a target path containing "..", and %~dp0.. expands to
-rem "<repo>\scripts\..", so resolve it to a clean absolute path first.
+rem %~dp0.. expands to "<repo>\scripts\..", so resolve it to a clean
+rem absolute path before deriving anything else from it.
 for %%A in ("%ROOT%") do set ROOT=%%~fA
 set BUILD=E:\NYXO-build
 if not "%~1"=="" (set OUT=%~1) else (set OUT=%ROOT%\dist)
@@ -83,8 +83,6 @@ rem   Error creating process <>. Reason: The parameter is incorrect.
 rem on screen after every install, successful or not. Giving PostInstallCmd,
 rem UserQuietInstCmd and AdminQuietInstCmd real values did not stop it, and no
 rem other SED field controls it, so the framework itself had to go.
-copy /Y "%ROOT%\scripts\install-payload.bat" "%STAGE%\install.bat" >nul || exit /b 1
-copy /Y "%ROOT%\scripts\make-shortcut.ps1" "%STAGE%\make-shortcut.ps1" >nul || exit /b 1
 
 rem Build the stub. It is one translation unit with no C++ runtime beyond the
 rem CRT the payload already bundles, so a plain cl.exe call is enough.
