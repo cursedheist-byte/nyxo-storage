@@ -37,9 +37,12 @@ Each phase ends with: compile, run tests, run benchmarks, document results, list
   interactively; the user must run `scripts\login.bat`, enter their phone number and the
   code from their Telegram app).
 - [ ] Real Telegram upload/download throughput benchmark (needs authorization).
-- [ ] Honour `retry_after` precisely.
+- [x] Honour `retry_after` precisely: the 429 wait is carried from TDLib to
+  the engine, slept interruptibly on its own retry budget, capped by
+  `maxServerRetryAfter`, and reported (not slept on) for synchronous reads.
+  4 unit tests: `Engine.RateLimit*`, `Engine.AbsurdRateLimit*`.
 
-## Phase 2 — Storage engine (COMPLETE — 69/69 tests pass against fake backend)
+## Phase 2 — Storage engine (COMPLETE — 96/96 tests pass against fake backend)
 
 - [x] SQLite schema, `user_version` migration, DAO, transactions, integrity and
   consistency checks (`include/nyxo/metadata/store.h`, `src/metadata/store.cpp`).
@@ -104,7 +107,10 @@ Exit criteria: N: mounts and passes the filesystem test suite (requires WinFsp d
   2FA password. After successful login the tool prints `ROUNDTRIP OK` and the
   `nyxo_ctl` CLI can perform `put`/`get` operations against the user's account.
 - [ ] Real Telegram upload/download throughput benchmark (needs authorization).
-- [ ] Honour `retry_after` precisely.
+- [x] Honour `retry_after` precisely: the 429 wait is carried from TDLib to
+  the engine, slept interruptibly on its own retry budget, capped by
+  `maxServerRetryAfter`, and reported (not slept on) for synchronous reads.
+  4 unit tests: `Engine.RateLimit*`, `Engine.AbsurdRateLimit*`.
 
 ## Phase 5 — Advanced Streaming Engine (COMPLETE — bounded RAM/SSD caching)
 
@@ -272,7 +278,7 @@ The project is complete only when:
 
 ## TESTING
 
-- [x] Complete test suite run: `E:\nyxo-build\nyxo.exe test` → 69/69 pass.
+- [x] Complete test suite run: `E:\NYXO-build\nyxo.exe test` → 96/96 pass.
 - [ ] Add tests for every new module (WinFsp integration, GUI actions, Telegram round-trip).
 - [ ] Test: Telegram auth, real upload/download, WinFsp mounting, File Explorer ops,
   large-file transfers, low-disk conditions, network interruptions, recovery,
@@ -301,7 +307,7 @@ At the end, provide:
 - [x] Complete source code in the existing repository.
 - [x] Final project directory structure.
 - [x] Compiled Windows binaries (all targets: nyxo_service, nyxo_ctl, nyxo_login, nyxo_tests, nyxo_bench).
-- [x] Test results (69/69 pass).
+- [x] Test results (96/96 pass).
 - [x] Performance benchmark report (AES-GCM seal 53.8 MiB/s; cold verified read 150.2 MiB/s;
   RAM cache 5,544 MiB/s; small files 38.1 files/s; SHA-256 219 MiB/s).
 - [ ] **Windows installer** (requires WiX/Inno Setup setup; user provides `.exe` or I generate).
@@ -343,7 +349,7 @@ At the end, provide:
 
 --- 
 
-**Summary of what is autonomously complete:** C++23 core engine (69/69 tests), AES-256-GCM
+**Summary of what is autonomously complete:** C++23 core engine (96/96 tests), AES-256-GCM
 encryption, chunk management, SQLite metadata with WAL+FULL, recovery journal, TDLib scaffold
 with real Telegram connectivity (probe verified), `nyxo_ctl` CLI with all commands,
 benchmarks with real crypto performance, project structure and 6 documentation files,

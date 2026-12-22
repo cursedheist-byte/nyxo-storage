@@ -120,6 +120,19 @@ std::string errorText(const json& ev) {
     return text;
 }
 
+// Telegram states its required wait in error.parameters.retry_after (seconds).
+// Returning it lets the caller wait exactly that long instead of guessing.
+std::int64_t retryAfterSeconds(const json& ev) {
+    if (!ev.contains("parameters") || !ev["parameters"].is_object()) return 0;
+    const auto& p = ev["parameters"];
+    if (!p.contains("retry_after")) return 0;
+    try {
+        return std::max<std::int64_t>(0, p["retry_after"].get<std::int64_t>());
+    } catch (...) {
+        return 0;
+    }
+}
+
 AuthState mapAuthState(std::string_view type) {
     if (type == "authorizationStateWaitTdlibParameters") return AuthState::WaitTdlibParameters;
     if (type == "authorizationStateWaitPhoneNumber") return AuthState::WaitPhoneNumber;
@@ -174,6 +187,7 @@ struct TdlibClient::Impl {
         bool succeeded = false;
         std::string error;
         std::int64_t messageId = 0;  // final id reported by Telegram
+        std::int64_t retryAfterSeconds = 0;
     };
 
     TdjsonApi api;
@@ -198,6 +212,25 @@ struct TdlibClient::Impl {
     std::map<std::string, std::shared_ptr<Pending>> pending;
     std::map<std::int64_t, RemoteFile> files;
     std::map<std::int64_t, SendOutcome> sends;
+
+    // TDLib can report a flood wait as an unsolicited "error" update while an
+    // upload or download is still in flight (the request was accepted, then the
+    // server answered 429). Without this, the upload wait loop below would sit
+    // until its 24 h deadline and the download loop until 30 min. Bumped on
+    // every such error so long-running waits can return immediately with the
+    // required interval and let the engine decide.
+    std::uint64_t rateLimitGeneration = 0;
+    std::int64_t rateLimitSeconds = 0;
+    std::string rateLimitMessage;
+
+    // Caller holds mu.
+    bool rateLimitedSince(std::uint64_t generation, std::int64_t* seconds,
+                          std::string* message) const {
+        if (rateLimitGeneration == generation) return false;
+        if (seconds) *seconds = rateLimitSeconds;
+        if (message) *message = rateLimitMessage;
+        return true;
+    }
 
     // ---- receiver thread -------------------------------------------------
     void receiverLoop() {
@@ -270,14 +303,20 @@ struct TdlibClient::Impl {
             const std::string text = errorText(err);
             {
                 std::lock_guard lock(mu);
-                sends[oldId] = SendOutcome{false, text, newId};
-                sends[newId] = SendOutcome{false, text, newId};
+                sends[oldId] = SendOutcome{false, text, newId, retryAfterSeconds(err)};
+                sends[newId] = SendOutcome{false, text, newId, retryAfterSeconds(err)};
             }
             notifyWaiters();
         } else if (type == "error") {
             {
                 std::lock_guard lock(mu);
                 lastError = errorText(ev);
+                const std::int64_t wait = retryAfterSeconds(ev);
+                if (wait > 0) {
+                    ++rateLimitGeneration;
+                    rateLimitSeconds = wait;
+                    rateLimitMessage = lastError;
+                }
             }
             notifyWaiters();
         }
@@ -749,6 +788,8 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
         BackendError code = BackendError::Unknown;
         result.message = impl_->fail(privateChat, &code);
         result.error = code;
+        result.retryAfterSeconds = retryAfterSeconds(privateChat);
+        if (result.retryAfterSeconds > 0) result.error = BackendError::RateLimited;
         return result;
     }
     const std::int64_t chatId = privateChat.value("id", std::int64_t{0});
@@ -772,6 +813,10 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
         BackendError code = BackendError::Unknown;
         result.message = impl_->fail(sent, &code);
         result.error = code;
+        result.retryAfterSeconds = retryAfterSeconds(sent);
+        // TDLib reports flood waits as 429 here; keep the classification even
+        // when the server attaches the wait to another code.
+        if (result.retryAfterSeconds > 0) result.error = BackendError::RateLimited;
         return result;
     }
     if (sent.value("@type", "") != "message") {
@@ -797,9 +842,16 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
     const auto deadline = std::chrono::steady_clock::now() + 24h;
     std::int64_t lastUploaded = -1;
     bool reported = false;
+    std::uint64_t rateGeneration = 0;
+    {
+        std::lock_guard lock(impl_->mu);
+        rateGeneration = impl_->rateLimitGeneration;
+    }
     while (impl_->running.load(std::memory_order_relaxed)) {
         Impl::SendOutcome outcome;
         bool done = false;
+        std::int64_t floodWait = 0;
+        std::string floodMessage;
         {
             std::lock_guard lock(impl_->mu);
             auto it = impl_->sends.find(sentId);
@@ -807,10 +859,32 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
                 outcome = it->second;
                 done = true;
             }
+            // The send request was accepted, but TDLib has since received a
+            // flood-wait error. Waiting out the full 24 h deadline would hang
+            // the caller; answering now lets the engine wait exactly as long as
+            // Telegram asked and try again.
+            if (!(done && outcome.succeeded) &&
+                impl_->rateLimitedSince(rateGeneration, &floodWait, &floodMessage)) {
+                result.error = BackendError::RateLimited;
+                result.retryAfterSeconds = floodWait;
+                result.message = floodMessage.empty()
+                                     ? std::format("Telegram is rate limiting uploads "
+                                                   "(retry after {} s)",
+                                                   floodWait)
+                                     : floodMessage;
+                impl_->lastError = result.message;  // mu is held here
+                return result;
+            }
         }
         if (done && !outcome.succeeded) {
             result.error = BackendError::Remote;
             result.message = outcome.error.empty() ? "Telegram rejected the upload" : outcome.error;
+            // A rejected send may carry the flood wait too; pass it on so the
+            // engine can wait rather than burn its retries in seconds.
+            result.retryAfterSeconds = outcome.retryAfterSeconds;
+            if (result.retryAfterSeconds > 0 && result.error == BackendError::Remote) {
+                result.error = BackendError::RateLimited;
+            }
             std::lock_guard lock(impl_->mu);
             impl_->lastError = result.message;
             return result;
@@ -891,6 +965,8 @@ DownloadResult TdlibClient::downloadRange(const std::string& fileId, std::int64_
         BackendError code = BackendError::Unknown;
         result.message = impl_->fail(resp, &code);
         result.error = code;
+        result.retryAfterSeconds = retryAfterSeconds(resp);
+        if (result.retryAfterSeconds > 0) result.error = BackendError::RateLimited;
         return result;
     }
     if (resp.value("@type", "") != "file") {
@@ -910,12 +986,33 @@ DownloadResult TdlibClient::downloadRange(const std::string& fileId, std::int64_
         fileSize > 0 ? std::min<std::int64_t>(fileSize, offset + limit) : offset + limit;
 
     const auto deadline = std::chrono::steady_clock::now() + 30min;
+    std::uint64_t rateGeneration = 0;
+    {
+        std::lock_guard lock(impl_->mu);
+        rateGeneration = impl_->rateLimitGeneration;
+    }
     while (impl_->running.load(std::memory_order_relaxed)) {
         RemoteFile cur = initial;
+        std::int64_t floodWait = 0;
+        std::string floodMessage;
         {
             std::lock_guard lock(impl_->mu);
             auto it = impl_->files.find(id);
             if (it != impl_->files.end()) cur = it->second;
+            // A flood wait can arrive as an unsolicited error while the
+            // download is still progressing. Report it instead of idle-waiting
+            // until the 30 min deadline.
+            const bool complete = cur.downloadComplete || cur.downloadedPrefix >= target;
+            if (!complete && impl_->rateLimitedSince(rateGeneration, &floodWait, &floodMessage)) {
+                result.error = BackendError::RateLimited;
+                result.retryAfterSeconds = floodWait;
+                result.message = floodMessage.empty()
+                                     ? std::format("Telegram is rate limiting downloads "
+                                                   "(retry after {} s)",
+                                                   floodWait)
+                                     : floodMessage;
+                return result;
+            }
         }
         if (onProgress) onProgress(TransferProgress{cur.id, cur.downloadedPrefix, cur.size});
         if (cur.downloadComplete || cur.downloadedPrefix >= target) {

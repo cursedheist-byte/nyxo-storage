@@ -1051,9 +1051,22 @@ bool StorageEngine::readRemoteRange(const metadata::Node& node, const metadata::
                 // The prefix was not actually extended, so do not remember it as
                 // downloaded: otherwise every later read of this block would
                 // skip the download and fail deep inside decryption instead.
-                std::lock_guard lock(cacheMu_);
-                knownPrefix_.erase(seg.remoteFileId);
+                {
+                    std::lock_guard lock(cacheMu_);
+                    knownPrefix_.erase(seg.remoteFileId);
+                }
                 result->ok = false;
+                if (dl.error == telegram::BackendError::RateLimited) {
+                    // A read is synchronous: the caller is an Explorer preview or
+                    // a program holding a file handle, so sleeping here for the
+                    // flood wait would freeze that caller. Report the required
+                    // wait instead; the read fails cleanly and succeeds once it
+                    // has passed.
+                    result->error = std::format(
+                        "Telegram is rate limiting this account; retry the read in {} s ({})",
+                        dl.retryAfterSeconds, dl.message);
+                    return false;
+                }
                 result->error = dl.message.empty() ? "cannot download the remote block" : dl.message;
                 return false;
             }
@@ -1144,6 +1157,18 @@ bool StorageEngine::generationCurrent(std::int64_t nodeId, std::uint64_t generat
 
 void StorageEngine::notifySync() { syncCv_.notify_all(); }
 
+bool StorageEngine::sleepUnlessStopping(std::chrono::milliseconds delay) {
+    std::unique_lock lock(mu_);
+    if (!running_) return false;
+    if (delay <= std::chrono::milliseconds::zero()) return true;
+    const auto deadline = std::chrono::steady_clock::now() + delay;
+    // A plain sleep would keep stop() blocked for the whole wait; a flood wait
+    // can legitimately be minutes long. Waiting on the queue condition with a
+    // deadline wakes immediately when running_ goes false.
+    queueCv_.wait_until(lock, deadline, [this] { return !running_; });
+    return running_;
+}
+
 void StorageEngine::workerLoop() {
     for (;;) {
         Job job;
@@ -1154,11 +1179,14 @@ void StorageEngine::workerLoop() {
             job = queue_.front();
             queue_.pop_front();
             ++activeUploads_;
+            ++activeJobsByNode_[job.nodeId];
         }
         processJob(job);
         {
             std::lock_guard lock(mu_);
             if (activeUploads_ > 0) --activeUploads_;
+            auto it = activeJobsByNode_.find(job.nodeId);
+            if (it != activeJobsByNode_.end() && --it->second == 0) activeJobsByNode_.erase(it);
         }
         notifySync();
     }
@@ -1198,9 +1226,14 @@ void StorageEngine::processJob(const Job& job) {
         if (cb) cb(p);
     };
 
-    const int attempts = std::max(0, config_.uploadRetries) + 1;
+    // Two independent budgets. Ordinary failures (transport, server) spend
+    // uploadRetries. A 429 spends rateLimitRetries instead, because Telegram
+    // answers a flood wait with "come back in N seconds" and failing the save
+    // early would throw away an upload Telegram is about to accept.
+    int ordinaryFailures = 0;
+    int rateLimitFailures = 0;
     std::string lastMessage;
-    for (int attempt = 0; attempt < attempts; ++attempt) {
+    for (;;) {
         if (!generationCurrent(job.nodeId, job.generation)) return;
         const auto current = store_.segment(job.nodeId, job.segmentIndex);
         if (!current) return;
@@ -1224,7 +1257,29 @@ void StorageEngine::processJob(const Job& job) {
             notifySync();
             return;
         }
-        if (attempt + 1 < attempts) std::this_thread::sleep_for(config_.uploadRetryDelay);
+        // A 429 is Telegram asking for time, not a broken transfer. Waiting the
+        // requested interval (not a guessed one) is the only way to stay inside
+        // the flood limits; retrying sooner is what escalates into a longer
+        // wait. Flood waits spend their own retry budget so a rate-limited save
+        // is not failed while Telegram is willing to accept it shortly.
+        if (up.error == telegram::BackendError::RateLimited) {
+            const auto wait = std::chrono::seconds(std::max<std::int64_t>(0, up.retryAfterSeconds));
+            if (wait > config_.maxServerRetryAfter) {
+                lastMessage = std::format(
+                    "Telegram asked to wait {} s before retrying; that exceeds the {} s "
+                    "worker limit, so the staged data is kept and can be retried later: {}",
+                    wait.count(), config_.maxServerRetryAfter.count(), lastMessage);
+                break;
+            }
+            ++rateLimitFailures;
+            if (rateLimitFailures > std::max(0, config_.rateLimitRetries)) break;
+            const auto delay = wait.count() > 0 ? wait : config_.uploadRetryDelay;
+            if (!sleepUnlessStopping(delay)) return;
+            continue;
+        }
+        ++ordinaryFailures;
+        if (ordinaryFailures >= std::max(1, config_.uploadRetries + 1)) break;
+        if (!sleepUnlessStopping(config_.uploadRetryDelay)) return;
     }
 
     // Out of retries. The staged bytes are kept: the user's data must never be
@@ -1287,11 +1342,14 @@ bool StorageEngine::finishSegment(const metadata::Segment& seg,
 bool StorageEngine::waitForSync(std::int64_t nodeId, std::chrono::milliseconds timeout) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::unique_lock lock(mu_);
-    const auto hasQueuedWork = [this, nodeId] {
+    const auto isPending = [this](std::int64_t id) {
+        if (const auto it = activeJobsByNode_.find(id);
+            it != activeJobsByNode_.end() && it->second > 0)
+            return true;
         return std::any_of(queue_.begin(), queue_.end(),
-                           [nodeId](const Job& job) { return job.nodeId == nodeId; });
+                           [id](const Job& job) { return job.nodeId == id; });
     };
-    const auto settled = [this, nodeId, &hasQueuedWork] {
+    const auto settled = [this, nodeId, &isPending] {
         const auto node = store_.node(nodeId);
         if (!node) return true;
         if (node->sync == SyncState::Synced) return true;
@@ -1299,7 +1357,12 @@ bool StorageEngine::waitForSync(std::int64_t nodeId, std::chrono::milliseconds t
         // waitForSync would return "failed" while the re-queued upload has not
         // even started yet.
         if (node->sync == SyncState::Failed || node->sync == SyncState::RecoveryRequired) {
-            return !hasQueuedWork();
+            // A worker that popped the job but has not reached the point of
+            // setting the node to Uploading yet leaves the queue empty while
+            // work is in progress. Without this, the first wait after
+            // retryFailed() could return "failed" for an upload that is about
+            // to succeed (observed as an intermittent test failure).
+            return !isPending(nodeId);
         }
         return false;
     };

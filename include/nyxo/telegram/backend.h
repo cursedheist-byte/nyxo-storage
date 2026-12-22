@@ -81,6 +81,10 @@ struct UploadResult {
     RemoteFile file;
     std::int64_t chatId = 0;      // Saved Messages chat holding the file
     std::int64_t messageId = 0;   // message id in that chat
+    // Telegram's own 429 "wait this long" hint, in seconds, as reported by
+    // TDLib in error.parameters.retry_after. Zero means "no hint". Callers must
+    // wait at least this long before trying again instead of guessing.
+    std::int64_t retryAfterSeconds = 0;
     bool ok() const noexcept { return error == BackendError::None && file.valid(); }
 };
 
@@ -88,6 +92,7 @@ struct DownloadResult {
     BackendError error = BackendError::NotFound;
     std::string message;
     RemoteFile file;
+    std::int64_t retryAfterSeconds = 0;  // see UploadResult
     bool ok() const noexcept { return error == BackendError::None; }
 };
 

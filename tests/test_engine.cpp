@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -53,6 +54,11 @@ public:
     std::atomic<int> readCalls{0};
     std::atomic<int> deleteCalls{0};
     std::atomic<int> failNextUploads{0};
+    // Telegram's flood control: the next N uploads answer RateLimited with the
+    // server's own retry_after, exactly as TdlibClient does for a 429.
+    std::atomic<int> rateLimitNextUploads{0};
+    std::atomic<int> rateLimitSeconds{2};
+    std::atomic<int> failNextDownloads{0};
     bool deferUploads = false;
     bool failDeletes = false;
     std::int64_t chatId = 4242;
@@ -91,6 +97,14 @@ public:
             r.message = "simulated upload failure";
             return r;
         }
+        if (rateLimitNextUploads.load() > 0) {
+            --rateLimitNextUploads;
+            r.error = BackendError::RateLimited;
+            r.retryAfterSeconds = rateLimitSeconds.load();
+            r.message = std::format("Too Many Requests: retry after {} (retry after {} s)",
+                                    r.retryAfterSeconds, r.retryAfterSeconds);
+            return r;
+        }
         std::ifstream in(localPath, std::ios::binary);
         if (!in) {
             r.error = BackendError::Io;
@@ -118,6 +132,13 @@ public:
         ++downloadCalls;
         DownloadResult r;
         std::lock_guard lock(mu);
+        if (failNextDownloads.load() > 0) {
+            --failNextDownloads;
+            r.error = BackendError::RateLimited;
+            r.retryAfterSeconds = rateLimitSeconds.load();
+            r.message = std::format("Too Many Requests: retry after {} s", r.retryAfterSeconds);
+            return r;
+        }
         auto it = remote.find(fileId);
         if (it == remote.end()) {
             r.error = BackendError::NotFound;
@@ -1113,4 +1134,148 @@ TEST(Engine, SealUsesMemoryProportionalToBlockSizeNotSegmentSize) {
             : 0;
     EXPECT_LT(growth, 8 * 1024 * 1024)
         << "peak working set grew by " << growth << " bytes while sealing";
+}
+
+// ---------------------------------------------------------------------------
+// Telegram flood control (429 + retry_after)
+// ---------------------------------------------------------------------------
+// Telegram does not merely reject a 429: it states how long to wait. The engine
+// used to retry after a fixed 500 ms regardless, which is how a rate-limited
+// account gets rate-limited harder. The tests below pin the required behaviour:
+// the server's own interval is waited out, the wait does not consume the
+// ordinary retry budget, and a wait too long for a worker fails the segment
+// without blocking it.
+TEST(Engine, RateLimitWaitsTheServerIntervalThenSucceeds) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadConcurrency = 1;
+    cfg.uploadRetries = 1;
+    // A deliberately slow ordinary retry: if the engine ignored retry_after it
+    // would come back after this delay instead, and the test would record it.
+    cfg.uploadRetryDelay = std::chrono::milliseconds(500);
+    f.start(cfg);
+
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "flood.bin", &err);
+    const std::string data = f.payload(40 * 1024, 31);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+
+    f.fake.rateLimitSeconds.store(1);
+    f.fake.rateLimitNextUploads.store(1);
+    const auto began = std::chrono::steady_clock::now();
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(20)));
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.store.segment(id, 0)->state, SegmentState::Confirmed);
+    EXPECT_GE(elapsed, std::chrono::milliseconds(950)) << "the server's wait was ignored";
+    // Everything else stays the same: two real upload attempts (one rejected,
+    // one accepted), and the flood wait did not eat the retry budget.
+    EXPECT_EQ(f.fake.uploadCalls.load(), 2);
+    EXPECT_EQ(readAll(*f.engine, id, 0, data.size()), data);
+}
+
+TEST(Engine, RateLimitDoesNotConsumeOrdinaryRetries) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadConcurrency = 1;
+    cfg.uploadRetries = 1;      // exactly one ordinary retry
+    cfg.rateLimitRetries = 3;
+    cfg.uploadRetryDelay = std::chrono::milliseconds(5);
+    f.start(cfg);
+
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "flood-budget.bin", &err);
+    const std::string data = f.payload(30 * 1024, 33);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+
+    // Three flood waits (no delay leaked from retry_after to keep the test
+    // quick: the fake reports 0 s, so the engine falls back to its own delay),
+    // then a transport failure, then success. With one shared budget this could
+    // not complete.
+    f.fake.rateLimitSeconds.store(0);
+    f.fake.rateLimitNextUploads.store(3);
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(20)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(f.fake.uploadCalls.load(), 4);
+    EXPECT_EQ(readAll(*f.engine, id, 0, data.size()), data);
+}
+
+TEST(Engine, AbsurdRateLimitFailsWithoutBlockingTheWorker) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.uploadConcurrency = 1;
+    cfg.maxServerRetryAfter = std::chrono::seconds(2);
+    f.start(cfg);
+
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "flood-long.bin", &err);
+    const std::string data = f.payload(20 * 1024, 35);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+
+    // Telegram sometimes demands hours. A worker must not sit on that: it would
+    // stall every other transfer behind it.
+    f.fake.rateLimitSeconds.store(3600);
+    f.fake.rateLimitNextUploads.store(1);
+    const auto began = std::chrono::steady_clock::now();
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    EXPECT_FALSE(f.engine->waitForSync(id, std::chrono::seconds(15)));
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+
+    EXPECT_LT(elapsed, std::chrono::seconds(10)) << "the worker slept on an hour-long wait";
+    ASSERT_EQ(f.store.node(id)->sync, SyncState::Failed);
+    const auto seg = *f.store.segment(id, 0);
+    EXPECT_EQ(seg.state, SegmentState::Failed);
+    // The message names the required wait, and the staged bytes are kept.
+    const std::string uploadError = f.engine->stats().uploadError;
+    EXPECT_NE(uploadError.find("3600"), std::string::npos) << uploadError;
+    EXPECT_NE(uploadError.find("retry"), std::string::npos) << uploadError;
+    EXPECT_TRUE(std::filesystem::exists(seg.stagingPath));
+
+    // And once the flood wait has expired on Telegram's side, the kept data is
+    // recoverable through the ordinary retry path.
+    f.fake.rateLimitNextUploads.store(0);
+    std::size_t requeued = 0;
+    for (int i = 0; i < 50 && requeued == 0; ++i) {
+        requeued = f.engine->retryFailed(&err);
+        if (requeued == 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_GE(requeued, 1u);
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(20)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+}
+
+TEST(Engine, RateLimitedReadFailsFastInsteadOfSleeping) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    cfg.ramCacheBytes = 0;  // force the read to reach the backend
+    f.start(cfg);
+
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "flood-read.bin", &err);
+    const std::string data = f.payload(40 * 1024, 37);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err));
+    ASSERT_TRUE(f.engine->seal(id, &err));
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(20)));
+
+    f.fake.rateLimitSeconds.store(3600);
+    f.fake.failNextDownloads.store(1);
+    std::vector<std::byte> buf(1024);
+    const auto began = std::chrono::steady_clock::now();
+    const auto rr = f.engine->read(id, 0, std::span<std::byte>(buf.data(), buf.size()));
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+
+    EXPECT_FALSE(rr.ok);
+    EXPECT_LT(elapsed, std::chrono::seconds(5)) << "a synchronous read blocked on a flood wait";
+    // The read names the wait and is not reported as data corruption.
+    EXPECT_FALSE(rr.integrityFailure);
+    EXPECT_NE(rr.error.find("rate limiting"), std::string::npos) << rr.error;
+    EXPECT_NE(rr.error.find("3600"), std::string::npos) << rr.error;
+
+    // The failed prefix bookkeeping is not poisoned: a later read works.
+    const auto again = f.engine->read(id, 0, std::span<std::byte>(buf.data(), buf.size()));
+    ASSERT_TRUE(again.ok) << again.error;
+    EXPECT_EQ(std::memcmp(buf.data(), data.data(), buf.size()), 0);
 }

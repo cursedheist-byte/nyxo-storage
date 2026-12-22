@@ -40,6 +40,16 @@ struct EngineConfig {
     std::size_t ramCacheBytes = 64ull * 1024 * 1024;
     int uploadRetries = 3;
     std::chrono::milliseconds uploadRetryDelay{500};
+    // Telegram's 429 answers carry their own required wait (retry_after). That
+    // wait is honoured exactly instead of uploadRetryDelay. A wait longer
+    // than this is not slept through inside a worker, because a flood wait of
+    // hours would stall the whole queue: the segment is failed with the
+    // required delay in its message and retryFailed() re-queues it later.
+    std::chrono::seconds maxServerRetryAfter{300};
+    // A flood wait is not a transient transport failure, so it has its own
+    // retry budget; spending the ordinary retry count on a 429 would fail a
+    // save that Telegram is willing to accept a minute later.
+    int rateLimitRetries = 5;
     bool autoRecover = true;
 };
 
@@ -206,6 +216,10 @@ private:
     // generation that has since been replaced by an in-place save.
     bool generationCurrent(std::int64_t nodeId, std::uint64_t generation);
     void workerLoop();
+    // Sleeps for `delay`, returning early with false when the engine is
+    // stopping. Used instead of a bare sleep so a shutdown or a flood wait does
+    // not keep stop() blocked for the whole interval.
+    bool sleepUnlessStopping(std::chrono::milliseconds delay);
     void processJob(const Job& job);
     bool finishSegment(const metadata::Segment& seg, const telegram::UploadResult& up,
                        std::uint64_t generation);
@@ -229,6 +243,10 @@ private:
     std::vector<std::thread> workers_;
     bool running_ = false;
     std::size_t activeUploads_ = 0;
+    // Jobs popped off queue_ but not finished yet, counted per node, so
+    // waitForSync can tell "failed and idle" from "failed but a worker is
+    // already retrying it behind an empty queue".
+    std::unordered_map<std::int64_t, std::size_t> activeJobsByNode_;
     std::function<void(const telegram::TransferProgress&)> progressCallback_;
     std::string lastError_;
 

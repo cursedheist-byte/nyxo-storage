@@ -30,7 +30,7 @@ Toolchain: MSVC 19.51 (VS 18), CMake 4.5, Ninja, vendored SQLite, TDLib 1.8.71.
 
 ## Tests
 
-`nyxo.exe test`: **69 tests in 8 suites, all passing.**
+`nyxo.exe test`: **96 tests in 11 suites, all passing.**
 
 ## Live Telegram round-trip — verified
 

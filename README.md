@@ -32,7 +32,7 @@ yxo.exe --version` printed `NYXO STORAGE 0.1.0`; `whoami.exe` copied to `N:` ran
 | **Whole-tree capacity accounting** — free space reflects files at any depth, not only top-level entries | **Done and verified** | nested 5 MiB write to `N:/final/deep/deeper` shrank `FreeSpace` by exactly `5242880` |
 | `nyxo_ctl` command-line front end: `status`, `put`, `get`, `ls`, `stat`, `rm`, `mkdir`, `check`, `recovery-create`, `recovery-restore` | **Done**; every verb exercised against the live account, including `put`/`get`/`stat`/`ls`/`rm` with a real remote delete | `scripts\ctl.bat` |
 
-Full suite: **88 tests in 11 suites, all passing** (`nyxo.exe test`), zero
+Full suite: **96 tests in 11 suites, all passing** (`nyxo.exe test`), zero
 warnings at `/W4 /permissive- /utf-8`.
 
 Benchmarks: see [`docs/benchmarks.md`](docs/benchmarks.md). Engine numbers use
@@ -115,9 +115,20 @@ framework, at build time or run time.
 - **Modifying/truncating an already synced file**: rejected explicitly (no
   copy-on-write re-upload yet). Files can only be written before `seal()`.
 - **Deduplication, SSD cache tier, pinned cache, read-ahead prefetch**: not implemented.
-- **Rate-limit (`retry_after`) handling**: errors are classified as
-  `RateLimited` and retried with simple linear backoff; `retry_after` is shown
-  in the error text but not yet honoured precisely.
+- **Rate-limit (`retry_after`) handling**: **done.** A 429 is no longer
+  retried after a fixed delay. TDLib's `retry_after` is carried through
+  `UploadResult`/`DownloadResult`, and the engine waits exactly that long,
+  interruptibly, on its own retry budget so a flood wait cannot consume the
+  ordinary upload retries. A wait longer than `maxServerRetryAfter` (300 s) is
+  not slept through inside a worker — the segment fails with the required
+  interval in its message and the staged bytes are kept for `retryFailed`.
+  Synchronous reads never sleep on a flood wait; they fail with the required
+  interval named. A flood wait that TDLib reports asynchronously, after a send
+  was already accepted, aborts the in-flight upload/download immediately
+  instead of idling to its 24 h / 30 min deadline. 4 unit tests pin this. Not
+  verified against a real 429 (Telegram would have to flood-limit the owner's
+  account on purpose), and the asynchronous-error path needs a live client, so
+  it is not unit-tested.
 - **Windows service installation / code signing**: the per-user installer is
   done (see *Install* above) and there is an autostart-at-sign-in helper, but
   there is no machine-wide Windows *service*, and the executable is **not

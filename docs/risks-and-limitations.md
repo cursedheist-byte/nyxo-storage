@@ -61,9 +61,15 @@ Known limitations in this build — do not treat the product as complete:
    chosen over batching; group commit is a Phase 5 optimization.
 8. **Performance is measured only locally** and only for the fake-backend
    engine (see `docs/benchmarks.md`). No claim is made about N: drive speed.
-9. **Rate limits** are classified and retried with linear backoff; `retry_after`
-   from Telegram is not yet honoured exactly and could cause repeated 429s
-   under heavy load.
+9. **Rate limits.** A 429 is now waited out for exactly the `retry_after`
+   Telegram states, on a separate retry budget, and a wait beyond
+   `maxServerRetryAfter` (300 s) fails the segment instead of stalling a worker.
+   Remaining limits: the wait is not yet surfaced as a countdown in the GUI, a
+   rate-limited *read* fails rather than waiting (a synchronous reader must not
+   block a program for minutes), and the behaviour is pinned by unit tests, not
+   by a deliberate real flood on the owner's account. The asynchronous flood
+   path (TDLib reports the wait as an unsolicited error after the send was
+   accepted) is exercised only against the live account, not by tests.
 10. **Concurrency limits.** Uploads default to 2 workers; tests cover
     concurrent uploads but not concurrent handles, locks or oplocks (no
     filesystem yet). `remove()` racing an active upload of the same node is not
@@ -119,6 +125,17 @@ Mitigation: hard cache quotas, free-space guards, pinning, and explicit errors.
   still present, the upload completed, and the downloaded bytes matched the
   original hash. The remaining gap is an interrupted *download* into the cache,
   which is re-fetched rather than resumed.
+- **Fixed: `waitForSync` could report "failed" for an upload that was about to
+  succeed.** The predicate treated a `Failed` node as final as soon as the
+  retry queue no longer held its job. A worker pops the job before it sets the
+  node to `Uploading`, so the queue could be empty while the retry was in
+  progress, and an immediate `waitForSync` after `retryFailed()` returned
+  `false`. It now also requires that no worker holds a job for that node, which
+  removes the intermittent test failure in
+  `Engine.RetryFailedRequeuesStagedSegments`,
+  `Engine.FailedUploadIsRetriedAfterRestartWithoutDataLoss` and
+  `Engine.AbsurdRateLimitFailsWithoutBlockingTheWorker` (observed roughly once
+  per 3 full runs before the fix, 10 clean runs after).
 - **Resolved: a Write no longer changes the file size.** `SWrite` used to call
   `setEndOfFile(offset + length)` after every write while `engine.write()`
   already maintained `size = max(size, offset + length)`. Windows dispatches
