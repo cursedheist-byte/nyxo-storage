@@ -632,15 +632,51 @@ struct WinFspFileSystem::Impl {
         if (newParent == 0 || leaf.empty()) return STATUS_OBJECT_PATH_NOT_FOUND;
 
         std::lock_guard lock(impl->namespaceMu);
+
+        const auto moving = impl->store.node(id);
+        if (!moving) return STATUS_OBJECT_NAME_NOT_FOUND;
+
+        // Validate EVERYTHING before deleting anything. This used to call
+        // engine.remove() on any existing target and only then attempt the
+        // rename, so "move folder over folder" silently deleted the target
+        // folder and all its contents and then nested the source inside it.
+        // Explorer's ReplaceIfExists is a request, not permission to lose data.
         if (auto existing = impl->store.child(newParent, leaf)) {
-            if (existing->id == id) return STATUS_SUCCESS;
+            const std::int64_t existingId = existing->id;
+            const metadata::NodeType existingType = existing->type;
+            if (existingId == id) return STATUS_SUCCESS;
             if (!ReplaceIfExists) return STATUS_OBJECT_NAME_COLLISION;
+
+            // A directory can only replace an empty directory; a file can only
+            // replace a file. Mixing the two is a type error, not a rename.
+            if (moving->type != existingType) return STATUS_ACCESS_DENIED;
+            if (existingType == metadata::NodeType::Directory &&
+                impl->directoryHasChildren(existingId)) {
+                return STATUS_DIRECTORY_NOT_EMPTY;
+            }
+            // Never step inside the subtree being moved, and never let a move
+            // leave a cycle: renameNode re-checks, but by then the target is
+            // already gone.
+            for (std::int64_t cursor = newParent; cursor > 0 && cursor != impl->rootId;) {
+                if (cursor == id) return STATUS_ACCESS_DENIED;
+                const auto up = impl->store.node(cursor);
+                if (!up) break;
+                cursor = up->parentId;
+            }
+
             std::vector<std::string> warnings;
-            std::string error;
-            impl->engine.remove(existing->id, &warnings, &error);
+            std::string removeError;
+            // existingId is copied out above: `existing` is only a copy of the
+            // row and must not be dereferenced after the node is deleted.
+            impl->engine.remove(existingId, &warnings, &removeError);
         }
         std::string error;
-        if (!impl->store.renameNode(id, newParent, leaf, &error)) return STATUS_ACCESS_DENIED;
+        if (!impl->store.renameNode(id, newParent, leaf, &error)) {
+            // A collision or a cycle is a naming conflict the caller can act
+            // on; anything else is not an access problem.
+            return error.find("own subtree") != std::string::npos ? STATUS_ACCESS_DENIED
+                                                                  : STATUS_OBJECT_NAME_COLLISION;
+        }
         return STATUS_SUCCESS;
     }
 
