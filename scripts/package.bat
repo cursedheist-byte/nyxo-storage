@@ -20,12 +20,13 @@ set BUILD=E:\NYXO-build
 if not "%~1"=="" (set OUT=%~1) else (set OUT=%ROOT%\dist)
 set STAGE=%TEMP%\nyxo-package
 
-if not exist "%SYSTEMROOT%\System32\iexpress.exe" (
-    echo ERROR: IExpress is required to build the setup and is missing
-    exit /b 1
-)
 if not exist "%BUILD%\nyxo.exe" (
     echo ERROR: build first: scripts\build.bat
+    exit /b 1
+)
+rem cl.exe is on PATH only inside the build environment.
+if not defined VCToolsInstallDir (
+    echo ERROR: run this from a shell prepared by scripts\env.bat
     exit /b 1
 )
 
@@ -72,39 +73,48 @@ if not defined CRT_DIR (
 )
 
 rem --- pack into a single self-installing .exe ------------------------------
-rem IExpress ships with Windows, so building the setup needs no extra
-rem dependency and the result is a genuine single file: it unpacks the program
-rem folder to a stable per-user location, makes a desktop shortcut and starts
-rem the app.
+rem The setup is our own tiny Win32 stub (tools/setup_stub.cpp) with a
+rem compressed payload appended (scripts/make_payload.py). No installer
+rem framework and no third-party tooling are involved.
 rem
-rem (The 7-Zip SFX module bundled with 7-Zip 24 does not read config.txt at all,
-rem so it cannot install to a chosen folder or launch anything; its only
-rem behaviour is "extract to a temp folder", which would break the sign-in
-rem auto-start path.)
+rem This replaces IExpress. IExpress always ran one extra, empty command line
+rem after the payload had finished, which put
+rem   Error creating process <>. Reason: The parameter is incorrect.
+rem on screen after every install, successful or not. Giving PostInstallCmd,
+rem UserQuietInstCmd and AdminQuietInstCmd real values did not stop it, and no
+rem other SED field controls it, so the framework itself had to go.
 copy /Y "%ROOT%\scripts\install-payload.bat" "%STAGE%\install.bat" >nul || exit /b 1
+copy /Y "%ROOT%\scripts\make-shortcut.ps1" "%STAGE%\make-shortcut.ps1" >nul || exit /b 1
 
-rem IExpress rejects its SED argument when it is quoted, so the SED is staged
-rem at a path with no spaces and passed bare. (Quoting it makes /N exit 1 and
-rem build nothing, with no console message -- which looks like a build error.)
-set SED=%TEMP%\nyxo-setup.sed
-if exist "%SED%" del /Q "%SED%"
-
-rem The SED lists every payload file, so hand-rolling it in batch would be a
-rem loop over comma/space sensitive names. One script writes it instead.
-python "%ROOT%\scripts\make_sed.py" "%STAGE%" "%SED%" "%OUT%\NYXO-STORAGE-Setup.exe" || exit /b 1
-
-rem A stale IExpress from an earlier failed run can hold a modal dialog and
-rem make /N return 1 without writing anything; clear it first.
-taskkill /F /IM iexpress.exe >nul 2>&1
-"%SYSTEMROOT%\System32\iexpress.exe" /N /Q %SED%
+rem Build the stub. It is one translation unit with no C++ runtime beyond the
+rem CRT the payload already bundles, so a plain cl.exe call is enough.
+rem
+rem The object file is named explicitly: /Fo"dir\" would end the argument
+rem with a backslash-quote pair, which the compiler reads as an escaped quote
+rem and then rejects the whole command line.
+set STUB_DIR=%STAGE%.stub
+if exist "%STUB_DIR%" rmdir /S /Q "%STUB_DIR%"
+mkdir "%STUB_DIR%"
+echo Building single-file setup stub...
+cl /nologo /O2 /EHsc /MD /W4 /DUNICODE /D_UNICODE "%ROOT%\tools\setup_stub.cpp" ^
+    /Fo"%STUB_DIR%\setup_stub.obj" /Fe"%STUB_DIR%\setup_stub.exe" ^
+    /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup ^
+    cabinet.lib shell32.lib shlwapi.lib ole32.lib user32.lib advapi32.lib
 if errorlevel 1 (
-    echo ERROR: IExpress failed to build the setup
+    echo ERROR: could not build the setup stub
+    exit /b 1
+)
+if not exist "%STUB_DIR%\setup_stub.exe" (
+    echo ERROR: the setup stub was not produced
     exit /b 1
 )
 
+python "%ROOT%\scripts\make_payload.py" "%STAGE%" "%STUB_DIR%\setup_stub.exe" ^
+    "%OUT%\NYXO-STORAGE-Setup.exe" || exit /b 1
+
 set TARGET=%OUT%\NYXO-STORAGE-Setup.exe
 if not exist "%TARGET%" (
-    echo ERROR: IExpress reported success but %TARGET% is missing
+    echo ERROR: the setup was not produced
     exit /b 1
 )
 
