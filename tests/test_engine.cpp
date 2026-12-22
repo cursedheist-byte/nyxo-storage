@@ -1,5 +1,13 @@
 #include <gtest/gtest.h>
 
+// Winsock/windows.h define min/max as macros unless asked not to, which breaks
+// every std::min/std::max in this file. NOMINMAX must come first.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -994,8 +1002,10 @@ TEST(Engine, SetFileSizeOnSyncedFileReopensForEdit) {
     const auto id = f.engine->createFile(kRootId, "grow.bin", &err);
     ASSERT_NE(id, 0);
 
-    const std::string small = f.payload(1000, 2);
-    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(small)), &err)) << err;
+    // Named `tiny`, not `small`: rpcndr.h (pulled in by windows.h) defines a
+    // `small` macro, which silently mangles the declaration.
+    const std::string tiny = f.payload(1000, 2);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(tiny)), &err)) << err;
     ASSERT_TRUE(f.engine->seal(id, &err)) << err;
     ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
     ASSERT_EQ(f.store.node(id)->sync, SyncState::Synced);
@@ -1047,4 +1057,57 @@ TEST(Engine, OverwriteOfSyncedFileReplacesContentAndReuploads) {
     EXPECT_EQ(readAll(*f.engine, id, 0, second.size()), second);
     // The replacement was actually uploaded, not served from the old objects.
     EXPECT_GT(f.fake.remoteCount(), objectsAfterFirst);
+}
+
+// Sealing must not need memory proportional to the segment size. It used to
+// read a whole segment into one std::vector, which is 1900 MiB with the
+// production configuration -- so closing a file reserved ~2 GB of RAM, and on
+// a smaller machine (or with two files closing together) the allocation threw
+// std::bad_alloc inside the upload thread and killed the app.
+//
+// The check is behavioural rather than a code inspection: seal a file whose
+// segments are deliberately large relative to the block size, and require that
+// peak memory stays near the block size instead of near the segment size.
+TEST(Engine, SealUsesMemoryProportionalToBlockSizeNotSegmentSize) {
+    Fixture f;
+    auto cfg = f.smallConfig();
+    // 8 MiB segments, 64 KiB blocks, one 8 MiB file: the old implementation
+    // would allocate the whole 8 MiB segment, the new one 64 KiB + one block's
+    // envelope. On the production profile the same ratio is 1900 MiB versus
+    // 4 MiB.
+    cfg.segmentSize = 8 * 1024 * KiB;
+    cfg.blockSize = 64 * KiB;
+    f.start(cfg);
+
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "big.bin", &err);
+    ASSERT_NE(id, 0);
+    const std::string payload = f.payload(8 * 1024 * KiB, 11);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(payload)), &err)) << err;
+
+    PROCESS_MEMORY_COUNTERS_EX before{};
+    ASSERT_TRUE(GetProcessMemoryInfo(GetCurrentProcess(),
+                                     reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&before),
+                                     sizeof(before)));
+
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+
+    PROCESS_MEMORY_COUNTERS_EX after{};
+    ASSERT_TRUE(GetProcessMemoryInfo(GetCurrentProcess(),
+                                     reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&after),
+                                     sizeof(after)));
+
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(30)));
+    EXPECT_EQ(f.store.node(id)->sync, SyncState::Synced);
+    EXPECT_EQ(readAll(*f.engine, id, 0, payload.size()), payload);
+
+    // The staging buffer, the fixture's own copy of the payload and the
+    // backend's copy are all counted, so the bound is generous. What it rules
+    // out is a jump of about the segment size (8 MiB here).
+    const std::uint64_t growth =
+        after.PeakWorkingSetSize > before.PeakWorkingSetSize
+            ? after.PeakWorkingSetSize - before.PeakWorkingSetSize
+            : 0;
+    EXPECT_LT(growth, 8 * 1024 * 1024)
+        << "peak working set grew by " << growth << " bytes while sealing";
 }

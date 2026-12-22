@@ -663,21 +663,22 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
 
     const std::uint64_t generation = node->generation;
     security::Sha256 wholeHash;
-    std::vector<std::byte> plain(static_cast<std::size_t>(config_.segmentSize));
+
+    // The plaintext is processed one block at a time, never one segment at a
+    // time. A segment is 1900 MiB by default, so buffering a whole segment
+    // would make every seal() call -- that is, every close of every written
+    // file -- reserve 1.9 GB of RAM. Two large files closing at once, or a PC
+    // with 8 GB, would fail the allocation, and an uncaught std::bad_alloc
+    // would take the whole app down. 4 MiB at a time is bounded and enough.
+    std::vector<std::byte> blockPlain(static_cast<std::size_t>(config_.blockSize));
     std::vector<std::byte> envelope;
+    std::array<std::uint8_t, security::kGcmNonceSize> nonce{};
     std::uint32_t segmentIndex = 0;
     std::uint64_t fileOffset = 0;
 
     while (fileOffset < fileSize) {
         const std::size_t segLength =
             static_cast<std::size_t>(std::min(config_.segmentSize, fileSize - fileOffset));
-        in.read(reinterpret_cast<char*>(plain.data()), static_cast<std::streamsize>(segLength));
-        if (static_cast<std::size_t>(in.gcount()) != segLength) {
-            setError(error, "staging file ended early while sealing");
-            return false;
-        }
-        const auto segPlain = std::span<const std::byte>(plain.data(), segLength);
-        wholeHash.update(segPlain);
 
         const auto segFile = segmentPath(nodeId, segmentIndex);
         std::ofstream segOut(segFile, std::ios::binary | std::ios::trunc);
@@ -686,6 +687,9 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
             return false;
         }
 
+        // The segment hash covers the plaintext, so it is folded in block by
+        // block as well; the file is read exactly once either way.
+        security::Sha256 segHash;
         std::vector<ChunkRecord> chunks;
         std::size_t blockOffset = 0;
         std::uint32_t blockIndex = 0;
@@ -693,9 +697,17 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
             const std::size_t blockLength =
                 static_cast<std::size_t>(std::min<std::uint64_t>(config_.blockSize,
                                                                  segLength - blockOffset));
-            const auto blockPlain = segPlain.subspan(blockOffset, blockLength);
+            in.read(reinterpret_cast<char*>(blockPlain.data()),
+                    static_cast<std::streamsize>(blockLength));
+            if (static_cast<std::size_t>(in.gcount()) != blockLength) {
+                setError(error, "staging file ended early while sealing");
+                return false;
+            }
+            const auto blockSpan =
+                std::span<const std::byte>(blockPlain.data(), blockLength);
+            wholeHash.update(blockSpan);
+            segHash.update(blockSpan);
 
-            std::array<std::uint8_t, security::kGcmNonceSize> nonce{};
             std::string nonceError;
             if (!security::randomBytes(std::span<std::uint8_t>(nonce), &nonceError)) {
                 setError(error, nonceError.empty() ? "cannot generate a nonce" : nonceError);
@@ -708,7 +720,7 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
             envelope.clear();
             std::string sealError;
             if (!security::aesGcmSeal(config_.key, std::span<const std::uint8_t>(nonce), aad,
-                                       blockPlain, envelope, &sealError)) {
+                                       blockSpan, envelope, &sealError)) {
                 setError(error, sealError.empty() ? "block encryption failed" : sealError);
                 return false;
             }
@@ -726,7 +738,7 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
             chunk.blockIndex = blockIndex;
             chunk.fileOffset = blockFileOffset;
             chunk.length = static_cast<std::uint32_t>(blockLength);
-            chunk.sha256 = security::sha256Hex(blockPlain);
+            chunk.sha256 = security::sha256Hex(blockSpan);
             chunk.state = ChunkState::Verified;
             chunks.push_back(std::move(chunk));
 
@@ -746,7 +758,7 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
         seg.length = segLength;
         seg.state = SegmentState::Pending;
         seg.uploadedBytes = 0;
-        seg.sha256 = security::sha256Hex(segPlain);
+        seg.sha256 = segHash.finishHex();
         seg.stagingPath = segFile.string();
         std::string segError;
         if (!store_.upsertSegment(seg, &segError)) {

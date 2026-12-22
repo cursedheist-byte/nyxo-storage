@@ -154,7 +154,9 @@ if(NYXO_MONOLITH)
         # GoogleTest's own main() would clash with the dispatcher, so the test
         # sources call nyxo::app::runTests and gtest_main is not linked.
         target_sources(nyxo PRIVATE ${NYXO_TEST_SRC})
-        target_link_libraries(nyxo PRIVATE GTest::gtest)
+        # psapi: the engine tests measure peak working set to prove that sealing
+        # a file does not allocate memory proportional to the segment size.
+        target_link_libraries(nyxo PRIVATE GTest::gtest psapi)
         add_test(NAME nyxo_tests COMMAND nyxo test)
     endif()
 else()
