@@ -32,12 +32,45 @@ yxo.exe --version` printed `NYXO STORAGE 0.1.0`; `whoami.exe` copied to `N:` ran
 | **Whole-tree capacity accounting** — free space reflects files at any depth, not only top-level entries | **Done and verified** | nested 5 MiB write to `N:/final/deep/deeper` shrank `FreeSpace` by exactly `5242880` |
 | `nyxo_ctl` command-line front end: `status`, `put`, `get`, `ls`, `stat`, `rm`, `mkdir`, `check`, `recovery-create`, `recovery-restore` | **Done**; every verb exercised against the live account, including `put`/`get`/`stat`/`ls`/`rm` with a real remote delete | `scripts\ctl.bat` |
 
-Full suite: **81 tests in 10 suites, all passing** (`nyxo.exe test`), zero
+Full suite: **88 tests in 11 suites, all passing** (`nyxo.exe test`), zero
 warnings at `/W4 /permissive- /utf-8`.
 
 Benchmarks: see [`docs/benchmarks.md`](docs/benchmarks.md). Engine numbers use
 an in-memory fake backend plus the real AES-256-GCM path; they are local
 engine/cache/SQLite costs, **not** Telegram network throughput.
+
+## Install (no technical knowledge needed)
+
+1. Open https://github.com/cursedheist-byte/nyxo-storage/releases/latest and
+   download **`NYXO-STORAGE-Setup.exe`**.
+2. Double-click it. Windows may show a SmartScreen warning, because the file is
+   not code-signed yet: choose **More info → Run anyway**.
+3. That is all. The setup copies the app to `%LOCALAPPDATA%\NYXO\app`, puts a
+   **NYXO STORAGE** shortcut on the desktop and starts the app. It asks no
+   questions, shows no licence page and no "finished" box — the window
+   appearing *is* the confirmation.
+
+The first time the app starts it checks whether the two things it needs from
+Windows are installed. **When they are, nothing extra is shown**: the normal
+window appears. **When something is missing**, one dialog names each missing
+item, says what stops working without it, and offers a single
+**Install and continue** button that downloads and installs everything (one
+UAC prompt), then starts the app normally.
+
+```bat
+nyxo.exe prerequisite-preview         :: inspect the "something is missing" gate
+nyxo.exe prerequisite-preview out.png :: same, plus a screenshot of it
+nyxo.exe service                      :: real per-item requirements report
+```
+
+The preview deliberately pretends both prerequisites are missing, so the gate
+can be inspected — and checked by a script for clipped text — on a machine
+where everything is already installed. `nyxo service` is the command that
+reports the machine's true state.
+
+The setup is one self-contained executable built from this repository
+(`tools/setup_stub.cpp` + `scripts/make_payload.py`); it needs no installer
+framework, at build time or run time.
 
 ## Encryption and key management
 
@@ -85,9 +118,12 @@ engine/cache/SQLite costs, **not** Telegram network throughput.
 - **Rate-limit (`retry_after`) handling**: errors are classified as
   `RateLimited` and retried with simple linear backoff; `retry_after` is shown
   in the error text but not yet honoured precisely.
-- **Windows service installation / installer / code signing**: not started.
-- **GUI packaging**: the Qt 6 GUI is built into `nyxo.exe` and runs (see
-  below), but there is no installer yet and it is not code-signed.
+- **Windows service installation / code signing**: the per-user installer is
+  done (see *Install* above) and there is an autostart-at-sign-in helper, but
+  there is no machine-wide Windows *service*, and the executable is **not
+  code-signed**, so SmartScreen warns on the first run.
+- **GUI packaging**: done — `dist\NYXO-STORAGE-Setup.exe` is one file that
+  installs the Qt 6 GUI and the plugins it loads.
 - **1 PB**: a configured *quota* (`kMaxVirtualCapacity` in `version.h`), reported
   as `TotalSize` with a genuinely computed `FreeSize` (quota minus real
   top-level bytes). It is not physical capacity and not achievable Telegram
@@ -204,6 +240,7 @@ scripts\build.bat
 
 ```bat
 scripts\build.bat
+scripts\package.bat   :: then build dist\NYXO-STORAGE-Setup.exe
 ```
 
 Configures with CMake/Ninja into `E:\NYXO-build` (C: is left untouched; the
