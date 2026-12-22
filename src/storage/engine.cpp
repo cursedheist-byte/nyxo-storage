@@ -117,6 +117,12 @@ bool StorageEngine::start(const EngineConfig& config, std::string* error) {
     config_ = config;
     cacheCapacity_ = config.ramCacheBytes;
     lastError_.clear();
+    {
+        // A fresh session must not trust a "this prefix is already downloaded"
+        // note: TDLib's own file cache may have been cleared between runs.
+        std::lock_guard lock(cacheMu_);
+        knownPrefix_.clear();
+    }
 
     {
         std::lock_guard lock(mu_);
@@ -1013,17 +1019,32 @@ bool StorageEngine::readRemoteRange(const metadata::Node& node, const metadata::
     }
     if (envelopeEnd > 0) {
         const auto need = static_cast<std::int64_t>(roundUp(envelopeEnd, kRemoteAlignment));
-        const auto have = static_cast<std::int64_t>(knownPrefix_[seg.remoteFileId]);
-        if (need > have) {
+        // knownPrefix_ is read here from several reader threads at once
+        // (Explorer preview, antivirus and an editor all read concurrently), so
+        // it is guarded by cacheMu_ like the block cache.
+        bool needDownload = false;
+        {
+            std::lock_guard lock(cacheMu_);
+            const auto it = knownPrefix_.find(seg.remoteFileId);
+            const std::int64_t have =
+                it == knownPrefix_.end() ? 0 : static_cast<std::int64_t>(it->second);
+            needDownload = need > have;
+            if (needDownload) knownPrefix_[seg.remoteFileId] = static_cast<std::uint64_t>(need);
+        }
+        if (needDownload) {
             // TDLib rejects priority 0 ("Priority must be between 1 and 32");
             // 16 is the neutral default used elsewhere in the client.
             auto dl = backend_.downloadRange(seg.remoteFileId, 0, need, 16, nullptr);
             if (!dl.ok()) {
+                // The prefix was not actually extended, so do not remember it as
+                // downloaded: otherwise every later read of this block would
+                // skip the download and fail deep inside decryption instead.
+                std::lock_guard lock(cacheMu_);
+                knownPrefix_.erase(seg.remoteFileId);
                 result->ok = false;
                 result->error = dl.message.empty() ? "cannot download the remote block" : dl.message;
                 return false;
             }
-            knownPrefix_[seg.remoteFileId] = static_cast<std::uint64_t>(need);
         }
     }
     return readLocalSegmentRange(seg, filePos, length, out, result);

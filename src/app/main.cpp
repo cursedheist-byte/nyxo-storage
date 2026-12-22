@@ -120,8 +120,7 @@ int main(int argc, char** argv) {
                           const_cast<char*>("--layout-check-min"), nullptr};
         return nyxo::app::runGui(3, check);
 #else
-        std::fputs("This build has no GUI (compiled with NYXO_ENABLE_QT=OFF).
-", stderr);
+        std::fputs("This build has no GUI (compiled with NYXO_ENABLE_QT=OFF).\n", stderr);
         return 3;
 #endif
     }
