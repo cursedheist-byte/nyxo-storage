@@ -42,9 +42,10 @@ warnings at `/W4 /permissive- /utf-8`.
 
 ### Android status
 
-The Android app compiles and packages cleanly: `:app:assembleDebug` produces
-`app-debug.apk` (~22 MB) containing `lib/arm64-v8a/{libnyxo.so, libtdjson.so,
-libc++_shared.so}`, and its JNI surface is verified mechanically — the 35
+The Android app compiles and packages cleanly: `:app:assembleRelease` produces
+`app-release.apk` (18 MB, verified not debuggable, lint clean) containing
+`lib/arm64-v8a/{libnyxo.so, libtdjson.so, libc++_shared.so}` and all eleven
+classes, and its JNI surface is verified mechanically — the 35
 `external fun` declarations in `NyxoCore.kt` match the 35 exported
 `Java_com_nyxo_storage_NyxoCore_*` symbols in `libnyxo.so` exactly, in both
 directions.
@@ -454,13 +455,19 @@ scripts\package.bat          :: -> desktop\dist\NYXO-STORAGE-Setup.exe
 Android, from `android/`:
 
 ```bat
-gradlew.bat :app:assembleDebug     :: -> app\build\outputs\apk\debug\app-debug.apk
+gradlew.bat :app:assembleRelease   :: -> app\build\outputs\apk\release\app-release.apk
 ```
 
 The Android build needs the NDK, CMake and a prebuilt `libtdjson.so` for the
 target ABI; `prebuilt/README.md` explains how to produce one from the TDLib
 sources. `android/local.properties` supplies `nyxo.telegram.apiId` and
 `nyxo.telegram.apiHash` and is never committed.
+
+The release APK is signed with the local debug key (`build.gradle.kts` points
+the release `signingConfig` at it). That is deliberate for GitHub Releases,
+which is not the Play Store: it produces an APK that installs, and it keeps the
+signing key out of the repository. It does mean updates must keep using the same
+key; rotating it would require uninstalling first.
 
 ## Documentation
 
