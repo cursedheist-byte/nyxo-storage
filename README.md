@@ -1,7 +1,12 @@
 # NYXO STORAGE
 
-High-performance Windows virtual cloud drive backed by Telegram (TDLib).
-C++23, MSVC, CMake/Ninja, SQLite, Windows CNG. No Python or Node in the product.
+High-performance virtual cloud drive backed by Telegram (TDLib), for Windows
+and Android. C++23, Qt 6, WinFsp, Android NDK, SQLite, AES-256-GCM (Windows CNG
+on the desktop, OpenSSL 3 on Android). No Python or Node in the product.
+
+Both applications are built from one shared core, kept in `shared/`. The
+Windows app lives in `desktop/`, the Android app in `android/`; they are
+separate apps with separate installers and are never mixed in the repository.
 
 **Status: work in progress.** What exists is real, compiled and tested; what
 does not exist is listed as not implemented below. No feature is claimed
@@ -35,11 +40,35 @@ yxo.exe --version` printed `NYXO STORAGE 0.1.0`; `whoami.exe` copied to `N:` ran
 Full suite: **96 tests in 11 suites, all passing** (`nyxo.exe test`), zero
 warnings at `/W4 /permissive- /utf-8`.
 
+### Android status
+
+The Android app compiles and packages cleanly: `:app:assembleDebug` produces
+`app-debug.apk` (~22 MB) containing `lib/arm64-v8a/{libnyxo.so, libtdjson.so,
+libc++_shared.so}`, and its JNI surface is verified mechanically — the 35
+`external fun` declarations in `NyxoCore.kt` match the 35 exported
+`Java_com_nyxo_storage_NyxoCore_*` symbols in `libnyxo.so` exactly, in both
+directions.
+
+What is **not** yet verified: the app has not been launched on a physical device
+or an emulator. No Android device was attached to this machine and no emulator
+system image is installed, and ARM64 code cannot execute on this x86_64 host.
+So the cryptographic path, the document provider and the UI are verified by
+inspection and by compilation, not by running. `nativeSelfCheck()` (the AES-GCM
+round trip, the SHA-256 known-answer test and the TDLib load probe) exists
+precisely so this can be confirmed on a real phone in one tap: **Settings → Run
+self-check** should report `gcm=OK; sha256=OK; tdlib=OK`.
+
 Benchmarks: see [`docs/benchmarks.md`](docs/benchmarks.md). Engine numbers use
 an in-memory fake backend plus the real AES-256-GCM path; they are local
 engine/cache/SQLite costs, **not** Telegram network throughput.
 
 ## Install (no technical knowledge needed)
+
+Both applications are on the same release page. They are separate downloads and
+separate apps; install either one or both, in any order. Nothing is mixed
+between them.
+
+### Windows
 
 1. Open https://github.com/cursedheist-byte/nyxo-storage/releases/latest and
    download **`NYXO-STORAGE-Setup.exe`**.
@@ -57,20 +86,21 @@ item, says what stops working without it, and offers a single
 **Install and continue** button that downloads and installs everything (one
 UAC prompt), then starts the app normally.
 
-```bat
-nyxo.exe prerequisite-preview         :: inspect the "something is missing" gate
-nyxo.exe prerequisite-preview out.png :: same, plus a screenshot of it
-nyxo.exe service                      :: real per-item requirements report
-```
+### Android
 
-The preview deliberately pretends both prerequisites are missing, so the gate
-can be inspected — and checked by a script for clipped text — on a machine
-where everything is already installed. `nyxo service` is the command that
-reports the machine's true state.
+1. On the same release page, download **`NYXO-STORAGE-Android.apk`**.
+2. Tap it, and allow **Install unknown apps** for whichever app you downloaded
+   it with (Chrome, Files, …). Android asks once.
+3. Open **NYXO STORAGE** and sign in to Telegram.
 
-The setup is one self-contained executable built from this repository
-(`tools/setup_stub.cpp` + `scripts/make_payload.py`); it needs no installer
-framework, at build time or run time.
+The build is `arm64-v8a`, which is every phone from roughly 2017 onwards. It
+needs **Android 7.0** or newer. The app asks for internet access and nothing
+else: no storage permission, no contacts, no location.
+
+Once connected, press **Mount device**. The 1 PB volume then appears in Files,
+in the system file picker and in every app that browses storage, the same way an
+SD card does. Android has no writable kernel mount for an ordinary app, so this
+Storage Access Framework volume is how the drive becomes system-wide storage.
 
 ## Encryption and key management
 
@@ -367,36 +397,70 @@ Messages are unaffected.
 
 ## Repository layout
 
+The two applications are kept in separate directories and share one core. The
+Windows app, the Android app and the shared code are never mixed.
+
 ```text
-include/nyxo/
-  telegram/auth.h        auth states, prompts, validation
-  telegram/backend.h     TelegramBackend interface + result types
-  telegram/tdlib_client.h  real TDLib implementation
-  storage/chunker.h      block/segment/range math
-  storage/engine.h       StorageEngine
-  metadata/store.h       SQLite MetadataStore
-  security/hash.h        SHA-256 (BCrypt)
-  security/crypto.h      AES-256-GCM, PBKDF2, random, MasterKey
-  security/keystore.h    DPAPI key file, recovery file, TDLib DB key
-  env.h, version.h
-src/
-  core/                  auth_state, env, version, backend enum names
-  telegram/tdlib_client.cpp   dynamic tdjson binding, receiver thread, upload/download
-  metadata/store.cpp     SQLite schema, migrations, integrity checks
-  storage/chunker.cpp, engine.cpp
-  security/hash.cpp, crypto.cpp, keystore.cpp
-  service_main.cpp       service status entry point
-tools/
-  nyxo_login.cpp         owner login + real round-trip test
-  nyxo_ctl.cpp           encrypted-storage CLI
-tests/                   GoogleTest suites (auth, chunker, crypto, hash, metadata, engine)
-benchmarks/bench_main.cpp
-scripts/                 env.bat, build.bat, login.bat, ctl.bat
+desktop/                 Windows application (unchanged behaviour)
+  include/nyxo/          Windows-only headers (security/keystore.h, env.h, …)
+  src/                   Qt GUI, WinFsp filesystem, keystore, CLI, tests
+  tests/, benchmarks/
+  scripts/               env.bat, build.bat, package.bat, login.bat, ctl.bat
                          (telegram.local.bat ignored)
+shared/                  compiled by BOTH apps
+  include/nyxo/
+    telegram/            auth.h, backend.h, tdlib_client.h
+    storage/             chunker.h, engine.h
+    metadata/            store.h
+    security/            crypto.h, hash.h   (platform-neutral)
+    platform/platform.h  the only OS seam: libraries, environment, sleep
+    version.h
+  src/                   core/ (auth_state, backend, version), telegram/tdlib_client,
+                         metadata/store, storage/{chunker,engine}
+  platform/windows/      crypto_windows.cpp, hash_windows.cpp (CNG), platform_windows
+  platform/android/      crypto_android.cpp, hash_android.cpp (OpenSSL 3), platform_android
+android/                 Android application
+  app/src/main/java/com/nyxo/storage/   Kotlin UI, session, Keystore, provider, JNI
+  app/src/main/cpp/      nyxo_jni.cpp (JNI bridge), CMakeLists.txt
+  app/src/main/res/      theme, strings, launcher icon
+  build.gradle.kts, settings.gradle.kts, gradle.properties
+                         (local.properties ignored: holds api_id/api_hash)
 third_party/             SQLite 3.55.0 amalgamation, nlohmann/json 3.11.3
-docs/                    architecture, environment audit, dependency plan, plan,
+                         (used by shared/ and desktop/)
+prebuilt/                per-ABI third-party libs; see prebuilt/README.md
+                         (contents gitignored: libtdjson.so, OpenSSL archives)
+docs/                    architecture, environment audit, dependency plan,
                          risks & limitations, benchmarks
 ```
+
+Both apps compile the *same* `shared/` sources. That is what makes the features
+identical rather than reimplemented: block sealing, segmentation, recovery,
+retry and flood handling are literally the same functions on both platforms.
+
+Only two things are platform-specific, each behind an unchanged shared header:
+`security/crypto.h` + `security/hash.h` (CNG on Windows, OpenSSL 3 on Android,
+with the same envelope and the same additional authenticated data), and
+`platform/platform.h` (dynamic library loading and environment).
+
+## Building each app
+
+Windows, from `desktop/`:
+
+```bat
+scripts\build.bat            :: -> E:\NYXO-build\nyxo.exe (GUI + CLI + tests)
+scripts\package.bat          :: -> desktop\dist\NYXO-STORAGE-Setup.exe
+```
+
+Android, from `android/`:
+
+```bat
+gradlew.bat :app:assembleDebug     :: -> app\build\outputs\apk\debug\app-debug.apk
+```
+
+The Android build needs the NDK, CMake and a prebuilt `libtdjson.so` for the
+target ABI; `prebuilt/README.md` explains how to produce one from the TDLib
+sources. `android/local.properties` supplies `nyxo.telegram.apiId` and
+`nyxo.telegram.apiHash` and is never committed.
 
 ## Documentation
 
