@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The whole UI is drawn in code (NyxoTheme.kt) with the desktop palette;
+         this theme only removes the platform's own chrome so the app does not
+         flash a light window before the first frame. -->
+    <style name="Theme.Nyxo" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:colorBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:textColorPrimary">#f5f5f7</item>
+        <item name="android:textColorSecondary">#98989d</item>
+        <item name="colorAccent">#f5f5f7</item>
+    </style>
+</resources>

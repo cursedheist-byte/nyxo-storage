@@ -21,6 +21,12 @@ compile_commands.json
 # Local secrets - never commit credentials
 **/telegram.local.bat
 **/*.local.bat
+# Android: same credentials, injected into the APK at build time.
+android/local.properties
+android/local.properties.bat
+**/local.properties
+*.keystore
+*.jks
 
 # Runtime data
 *.log
@@ -28,3 +34,18 @@ compile_commands.json
 
 # Packaged output
 dist/
+
+# Prebuilt native libraries and the Android build tree
+prebuilt/*/*/
+!prebuilt/README.md
+# Android build output. Anchored with ** because AGP writes caches into
+# both android/.cxx and android/app/.cxx, and a rule for only the first left
+# the second tracked.
+android/.gradle/
+android/build/
+android/app/build/
+**/.cxx/
+android/.idea/
+local.properties
+*.apk
+*.aab

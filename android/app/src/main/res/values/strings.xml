@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NYXO STORAGE</string>
+    <string name="documents_provider_label">NYXO STORAGE</string>
+    <string name="documents_root_summary">Virtual Telegram-backed storage</string>
+</resources>

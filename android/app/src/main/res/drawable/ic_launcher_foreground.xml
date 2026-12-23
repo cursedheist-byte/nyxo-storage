@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The NYXO mark: a hexagonal storage cell with the volume's fill bar, drawn
+     at the adaptive-icon 108dp grid with the safe zone (66dp) respected. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Hexagon outline -->
+    <path
+        android:pathData="M54,26 L76,39 L76,65 L54,78 L32,65 L32,39 Z"
+        android:strokeColor="#f5f5f7"
+        android:strokeWidth="3"
+        android:fillColor="#1c1c1e"
+        android:strokeLineJoin="round" />
+
+    <!-- Inner fill bars: the storage level reading -->
+    <path
+        android:pathData="M43,50 L65,50"
+        android:strokeColor="#f5f5f7"
+        android:strokeWidth="3"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M43,57 L58,57"
+        android:strokeColor="#98989d"
+        android:strokeWidth="3"
+        android:strokeLineCap="round" />
+</vector>

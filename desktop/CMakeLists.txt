@@ -23,8 +23,8 @@ function(nyxo_warnings target)
 endfunction()
 
 # ---- vendored SQLite amalgamation (compiled as C) ----
-add_library(nyxo_sqlite STATIC third_party/sqlite/sqlite3.c)
-target_include_directories(nyxo_sqlite PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite)
+add_library(nyxo_sqlite STATIC ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/sqlite/sqlite3.c)
+target_include_directories(nyxo_sqlite PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/sqlite)
 target_compile_definitions(nyxo_sqlite PRIVATE
     SQLITE_THREADSAFE=1
     SQLITE_DQS=0
@@ -59,7 +59,9 @@ file(GLOB_RECURSE NYXO_CORE_SRC CONFIGURE_DEPENDS
 add_library(nyxo_core STATIC
     ${NYXO_SHARED_CORE_SRC}
     ${NYXO_CORE_SRC}
-    ${NYXO_SHARED_DIR}/platform/windows/platform_windows.cpp)
+    ${NYXO_SHARED_DIR}/platform/windows/platform_windows.cpp
+    ${NYXO_SHARED_DIR}/platform/windows/crypto_windows.cpp
+    ${NYXO_SHARED_DIR}/platform/windows/hash_windows.cpp)
 nyxo_warnings(nyxo_core)
 target_include_directories(nyxo_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -79,7 +81,7 @@ if(NYXO_ENABLE_TELEGRAM)
     target_include_directories(nyxo_telegram PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${NYXO_SHARED_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
     # tdjson is bound at runtime with LoadLibrary, so no import library is needed.
     target_link_libraries(nyxo_telegram PUBLIC nyxo_core)
 

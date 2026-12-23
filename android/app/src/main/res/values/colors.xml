@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Same values as NyxoTheme.kt; kept here for the launcher icon and for
+         any platform control that resolves a colour resource. -->
+    <color name="nyxo_background">#ff000000</color>
+    <color name="nyxo_card">#ff1c1c1e</color>
+    <color name="nyxo_border">#ff2c2c2e</color>
+    <color name="nyxo_text">#fff5f5f7</color>
+    <color name="nyxo_text_secondary">#ff98989d</color>
+</resources>
