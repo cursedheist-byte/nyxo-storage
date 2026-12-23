@@ -19,8 +19,8 @@ compile_commands.json
 *.user
 
 # Local secrets - never commit credentials
-scripts/telegram.local.bat
-scripts/*.local.bat
+**/telegram.local.bat
+**/*.local.bat
 
 # Runtime data
 *.log
