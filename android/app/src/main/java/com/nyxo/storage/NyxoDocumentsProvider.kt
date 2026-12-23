@@ -118,7 +118,10 @@ class NyxoDocumentsProvider : DocumentsProvider() {
             add(documentIdFor(ROOT_DOCUMENT_NODE))                // DOCUMENT_ID
             add("NYXO STORAGE")                                   // TITLE
             add(                                                  // SUMMARY
-                if (active?.authorized() == true) "${Format.bytes(capacity)} on Telegram"
+                // Format.capacity, not Format.bytes: bytes() is binary so it
+                // would render this decimal petabyte as "909.49 TiB" and
+                // contradict the "1 PB" the app's own dashboard shows.
+                if (active?.authorized() == true) "${Format.capacity(capacity)} on Telegram"
                 else "Connect Telegram in the NYXO STORAGE app"
             )
             add(android.R.drawable.ic_menu_upload)                // ICON
@@ -271,23 +274,43 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         val handle = active.nativeHandle
 
         Thread({
+            // One buffer sized to the block granularity: a 2 GB video then costs
+            // 4 MB rather than 2 GB, and a small file does not allocate 4 MB for
+            // a few hundred bytes.
             val buffer = ByteArray(4 * 1024 * 1024)
             var offset = 0L
+            var failed: String? = null
             try {
                 java.io.FileOutputStream(writeEnd.fileDescriptor).use { out ->
                     while (true) {
-                        val count = NyxoCore.nativeRead(handle, nodeId, offset, buffer, buffer.size)
-                        if (count <= 0) break
+                        val count =
+                            NyxoCore.nativeRead(handle, nodeId, offset, buffer, buffer.size)
+                        // A negative count is a real read failure (a block that
+                        // failed its integrity check, or a transport error), not
+                        // the end of the file. Breaking here would hand the
+                        // consumer a silently truncated file; close the pipe
+                        // with the error instead, so the reader sees an I/O
+                        // failure and does not treat half a file as the whole.
+                        if (count < 0) {
+                            failed = NyxoCore.nativeLastError(handle)
+                                .ifEmpty { "the file could not be read" }
+                            break
+                        }
+                        if (count == 0) break
                         out.write(buffer, 0, count)
                         offset += count
                     }
                 }
             } catch (_: Exception) {
-                // The consumer closed early (video seek, preview cancel). Not an
-                // error, and the pipe is already gone.
+                // The consumer closed early (video seek, preview cancel) or the
+                // pipe broke. Not worth reporting: nobody is reading any more.
             } finally {
                 try {
-                    writeEnd.close()
+                    if (failed != null) {
+                        writeEnd.closeWithError(failed)
+                    } else {
+                        writeEnd.close()
+                    }
                 } catch (_: IOException) {
                 }
             }
@@ -315,6 +338,7 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         Thread({
             val buffer = ByteArray(4 * 1024 * 1024)
             var offset = 0L
+            var failure: String? = null
             try {
                 if (truncate) {
                     // Discards the old segments so a shorter rewrite cannot
@@ -329,20 +353,44 @@ class NyxoDocumentsProvider : DocumentsProvider() {
                     while (true) {
                         val count = input.read(buffer)
                         if (count <= 0) break
-                        if (NyxoCore.nativeWrite(handle, nodeId, offset, buffer, count) < 0) break
+                        if (NyxoCore.nativeWrite(handle, nodeId, offset, buffer, count) < 0) {
+                            // Stop at the first failed write. Sealing after a
+                            // short write would mark a truncated file as
+                            // complete, which is worse than failing: the caller
+                            // would believe it saved the whole thing.
+                            failure = NyxoCore.nativeLastError(handle)
+                                .ifEmpty { "the file could not be written" }
+                            break
+                        }
                         offset += count
                     }
                 }
-                NyxoCore.nativeSeal(handle, nodeId)
-            } catch (_: Exception) {
-                // Reported through the app's own status; a failed write leaves
-                // the node in a state Recovery can fix.
+                if (failure == null) {
+                    if (!NyxoCore.nativeSeal(handle, nodeId)) {
+                        failure = NyxoCore.nativeLastError(handle)
+                            .ifEmpty { "the file could not be sealed" }
+                    }
+                }
+            } catch (e: Exception) {
+                failure = e.message ?: "the file could not be written"
+            } catch (e: OutOfMemoryError) {
+                failure = "the file is too large to buffer"
             } finally {
                 try {
-                    readEnd.close()
+                    if (failure != null) readEnd.closeWithError(failure) else readEnd.close()
                 } catch (_: IOException) {
                 }
-                requireNotNull(context).let { notifyChildrenChanged(it, node.parentId) }
+                val ctx = context
+                if (ctx != null) {
+                    // The parent's listing shows the new size/state either way.
+                    notifyChildrenChanged(ctx, node.parentId)
+                    // A write failure is only visible to the app that was
+                    // writing if the pipe is closed with the error; a caller
+                    // that ignored it would otherwise see a successful save.
+                    if (failure != null) {
+                        android.util.Log.e("NyxoProvider", "write failed: $failure")
+                    }
+                }
             }
         }, "nyxo-provider-write-$nodeId").start()
 

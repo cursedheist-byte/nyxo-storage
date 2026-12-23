@@ -236,5 +236,20 @@ object Format {
         val grouped = java.lang.String.format(java.util.Locale.ROOT, "%,d", bytes).replace(',', ' ')
         return "$grouped bytes"
     }
+
+    /**
+     * The advertised volume capacity, spelled the way the desktop dashboard
+     * spells it ("1 PB").
+     *
+     * Deliberately not [bytes]: that function is for file sizes and uses binary
+     * powers to match the desktop, so feeding it the decimal 1 PB capacity
+     * would print "909.49 TiB" - a different unit and a different number from
+     * the "1 PB" the same app shows on its own dashboard. Capacity is decimal
+     * on both platforms, so it gets its own formatter.
+     */
+    fun capacity(total: Long): String {
+        if (total >= 1_000_000_000_000_000L) return "1 PB"
+        return bytes(total)
+    }
 }
 
