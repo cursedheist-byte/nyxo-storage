@@ -94,8 +94,8 @@ UAC prompt), then starts the app normally.
 3. Open **NYXO STORAGE** and sign in to Telegram.
 
 The build is `arm64-v8a`, which is every phone from roughly 2017 onwards. It
-needs **Android 7.0** or newer. The app asks for internet access and nothing
-else: no storage permission, no contacts, no location.
+needs **Android 8.0** or newer (`minSdk 26`). The app asks for internet access
+and nothing else: no storage permission, no contacts, no location.
 
 Once connected, press **Mount device**. The 1 PB volume then appears in Files,
 in the system file picker and in every app that browses storage, the same way an

@@ -41,6 +41,8 @@ object NyxoCore {
         deviceModel: String,
         systemVersion: String,
         sessionPassword: String,
+        cacheMegabytes: Int,
+        uploadConcurrency: Int,
         listener: ProgressListener?
     ): Boolean
 

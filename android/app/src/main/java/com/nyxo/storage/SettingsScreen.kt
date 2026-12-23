@@ -11,10 +11,10 @@ import android.widget.TextView
  * RAM cache size, parallel uploads, recovery, retrying failed uploads, and a
  * self-check that proves the crypto and TDLib paths work.
  *
- * The engine's configuration is fixed at start(), so unlike the desktop (which
- * persists settings to an INI file and reads them next launch) a change here
- * applies on the next start. The screen says so rather than pretending the
- * value took effect immediately.
+ * The engine's configuration is fixed at start(), so a change here applies on
+ * the next start. The values are persisted in EngineSettings and passed into
+ * nativeStart, so "next start" genuinely picks them up; the screen says so
+ * rather than pretending the value took effect immediately.
  */
 class SettingsScreen(activity: MainActivity, session: NyxoSession) :
     MainActivity.Screen(activity, session) {
@@ -50,11 +50,13 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
         performance.addView(cacheRow)
 
         val cacheBar = SeekBar(ctx).apply {
-            max = 7 // 32..256 MB, doubling
-            progress = 1
+            max = 7 // 32 MiB doubling to 4096 MiB
+            progress = EngineSettings.stepForCacheMb(EngineSettings.DEFAULT_CACHE_MB)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
-                    cacheMegabytes = 32L shl value
+                    if (!settingsLoaded) return
+                    cacheMegabytes = EngineSettings.cacheMbForStep(value)
+                    engineSettings.cacheMegabytes = cacheMegabytes
                     updateCacheLabel()
                 }
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
@@ -73,11 +75,13 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
         performance.addView(concurrencyRow)
 
         val concurrencyBar = SeekBar(ctx).apply {
-            max = 3
-            progress = 1
+            max = EngineSettings.MAX_CONCURRENCY - EngineSettings.MIN_CONCURRENCY
+            progress = EngineSettings.DEFAULT_CONCURRENCY - EngineSettings.MIN_CONCURRENCY
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
-                    uploadConcurrency = value + 1
+                    if (!settingsLoaded) return
+                    uploadConcurrency = value + EngineSettings.MIN_CONCURRENCY
+                    engineSettings.uploadConcurrency = uploadConcurrency
                     updateConcurrencyLabel()
                 }
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
@@ -156,8 +160,7 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
         )
 
         view = NyxoTheme.wrap(ctx, column)
-        updateCacheLabel()
-        updateConcurrencyLabel()
+        loadSettings(cacheBar, concurrencyBar)
         refresh()
     }
 
@@ -167,14 +170,31 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
             return
         }
         val stats = NyxoCore.stats(session.nativeHandle)
+        // Show the engine's upload error while there is one, and clear it when
+        // there is not. Leaving it up forever meant a recovered failure still
+        // read as a current one, which is the kind of stale state that makes a
+        // working app look broken.
         if (stats.uploadError.isNotEmpty()) {
             errorLine.text = stats.uploadError
             errorLine.visibility = View.VISIBLE
+        } else if (transientError == null) {
+            errorLine.visibility = View.GONE
         }
     }
 
-    private var cacheMegabytes: Long = 64
-    private var uploadConcurrency: Int = 2
+    private val engineSettings: EngineSettings
+        get() = (activity.application as NyxoApplication).engineSettings
+
+    private var cacheMegabytes: Int = EngineSettings.DEFAULT_CACHE_MB
+    private var uploadConcurrency: Int = EngineSettings.DEFAULT_CONCURRENCY
+    private var settingsLoaded = false
+
+    /**
+     * A failure raised by this screen's own actions (recover, retry, a bad
+     * handle) rather than by the engine. Kept separately so refresh() can clear
+     * the engine's error without wiping a message the user has not acted on yet.
+     */
+    private var transientError: String? = null
 
     private fun updateCacheLabel() {
         cacheValue.text = "${cacheMegabytes} MB"
@@ -184,12 +204,41 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
         concurrencyValue.text = uploadConcurrency.toString()
     }
 
+    /**
+     * Shows the persisted values, not hard-coded defaults.
+     *
+     * Called from init before refresh(). It also flags [settingsLoaded] so the
+     * seekbar listeners, which fire while the handles are being positioned,
+     * cannot write a half-initialised value back over the stored one.
+     */
+    private fun loadSettings(cacheBar: SeekBar, concurrencyBar: SeekBar) {
+        cacheMegabytes = engineSettings.cacheMegabytes
+        uploadConcurrency = engineSettings.uploadConcurrency
+        cacheBar.progress = EngineSettings.stepForCacheMb(cacheMegabytes)
+        concurrencyBar.progress =
+            (uploadConcurrency - EngineSettings.MIN_CONCURRENCY)
+                .coerceIn(0, EngineSettings.MAX_CONCURRENCY - EngineSettings.MIN_CONCURRENCY)
+        settingsLoaded = true
+        updateCacheLabel()
+        updateConcurrencyLabel()
+    }
+
+    private fun showError(message: String) {
+        transientError = message
+        errorLine.text = message
+        errorLine.visibility = View.VISIBLE
+    }
+
+    private fun clearError() {
+        transientError = null
+        errorLine.visibility = View.GONE
+    }
+
     /** Runs a maintenance action off the UI thread and reports the count. */
     private fun run(tag: String, verb: String, action: (Long) -> Int) {
         val handle = session.nativeHandle
         if (handle == 0L) {
-            errorLine.text = "The storage engine is not running."
-            errorLine.visibility = View.VISIBLE
+            showError("The storage engine is not running.")
             return
         }
         Thread({
@@ -201,10 +250,9 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
             }
             activity.runOnUiThread {
                 if (message != null) {
-                    errorLine.text = message
-                    errorLine.visibility = View.VISIBLE
+                    showError(message)
                 } else {
-                    errorLine.visibility = View.GONE
+                    clearError()
                     android.widget.Toast.makeText(
                         activity, "$verb $count item(s).", android.widget.Toast.LENGTH_SHORT
                     ).show()

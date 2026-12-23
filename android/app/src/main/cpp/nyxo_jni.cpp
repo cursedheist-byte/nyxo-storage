@@ -264,7 +264,8 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeStart(
     JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring dataDir, jstring apiId,
     jstring apiHash, jstring masterKeyHex, jstring deviceModel, jstring systemVersion,
-    jstring sessionPassword, jobject listener) {
+    jstring sessionPassword, jint cacheMegabytes, jint uploadConcurrency,
+    jobject listener) {
     EngineHandle* handle = fromHandle(ptr);
     if (handle == nullptr) return JNI_FALSE;
 
@@ -340,6 +341,19 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         engineConfig.stagingDir = rootPath / "staging";
         engineConfig.key = key;
         engineConfig.autoRecover = true;
+        // SettingsScreen's two controls are wired here rather than being
+        // display-only: the engine configuration is fixed at start(), so the
+        // values the user chose are passed in and take effect on this start.
+        // Both are clamped because a JNI caller can pass anything, and a zero
+        // cache or a zero-worker pool would look like a hang, not a setting.
+        if (cacheMegabytes >= 8) {
+            engineConfig.ramCacheBytes =
+                static_cast<std::size_t>(cacheMegabytes) * 1024ull * 1024ull;
+        }
+        if (uploadConcurrency >= 1) {
+            engineConfig.uploadConcurrency =
+                static_cast<std::size_t>(uploadConcurrency > 8 ? 8 : uploadConcurrency);
+        }
         if (!engine->start(engineConfig, &error)) {
             backend->stop();
             handle->setError("the storage engine could not be started: " + error);

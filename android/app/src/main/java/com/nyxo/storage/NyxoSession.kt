@@ -13,6 +13,7 @@ import java.io.File
 class NyxoSession(
     private val dataDir: File,
     private val keyStore: MasterKeyStore,
+    private val settings: EngineSettings,
     private val apiId: String,
     private val apiHash: String
 ) {
@@ -73,6 +74,8 @@ class NyxoSession(
                 android.os.Build.MODEL ?: "Android",
                 "Android ${android.os.Build.VERSION.RELEASE}",
                 "",
+                settings.cacheMegabytes,
+                settings.uploadConcurrency,
                 null
             )
         } catch (e: Throwable) {

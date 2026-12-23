@@ -24,6 +24,7 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
     private val statusBadge: TextView
     private val accountLine: TextView
     private val errorLine: TextView
+    private val mountError: TextView
     private val statsLine: TextView
     private val connectButton: Button
     private val mountButton: Button
@@ -51,19 +52,19 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
 
         column.addView(NyxoTheme.label(ctx, "NYXO STORAGE", 13f, NyxoTheme.TEXT_SECONDARY, true))
 
-        val titleRow = NyxoTheme.row(ctx).apply {
-            layoutParams = NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 6))
-        }
-        titleRow.addView(NyxoTheme.hero(ctx, "Dashboard"), NyxoTheme.marginParams(
-            width = 0, height = ViewGroup.LayoutParams.WRAP_CONTENT).also { it.weight = 1f })
+        // Title and status badge stacked, not side by side. The desktop puts
+        // them in one row because it opens at 900px wide; a 40sp "Dashboard"
+        // plus a "Not signed in" pill does not fit a 360dp phone, and the badge
+        // is the part that would be clipped.
+        column.addView(NyxoTheme.hero(ctx, "Dashboard"), NyxoTheme.marginParams(
+            top = NyxoTheme.dp(ctx, 6)))
 
         statusBadge = NyxoTheme.label(ctx, "Starting", 12f, NyxoTheme.TEXT_SECONDARY, true).apply {
             setPadding(NyxoTheme.dp(ctx, 14), NyxoTheme.dp(ctx, 6),
                 NyxoTheme.dp(ctx, 14), NyxoTheme.dp(ctx, 6))
             background = NyxoTheme.pill(ctx, NyxoTheme.CARD)
         }
-        titleRow.addView(statusBadge)
-        column.addView(titleRow)
+        column.addView(statusBadge, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10)))
 
         // ---- Telegram card -------------------------------------------------
         val telegramCard = NyxoTheme.column(ctx).apply {
@@ -119,6 +120,15 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         }
         mountCard.addView(statsLine)
 
+        // Mount failures belong beside the mount button, not under the Telegram
+        // account: "the staging directory is not writable" under "Telegram
+        // account" reads as a Telegram problem, which it is not.
+        mountError = NyxoTheme.label(ctx, "", 13f, NyxoTheme.DANGER).apply {
+            visibility = View.GONE
+            layoutParams = NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10))
+        }
+        mountCard.addView(mountError)
+
         mountButton = NyxoTheme.primaryButton(ctx, "Mount device").apply {
             layoutParams = NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 16))
             setOnClickListener { mount() }
@@ -158,13 +168,13 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
             // Every not-ready state offers the action that actually unblocks it,
             // rather than a message with no way forward.
             when (state) {
-                // Sign in, then come back to this screen already mounted: the
-                // login screen replaces the stack so there is exactly one Home
-                // to return to.
+                // Sign in first. The login screen pops itself once Telegram
+                // reports Ready, which brings the user back here to press Mount
+                // again - nothing was mounted, so there is nothing to restore.
                 "not_authorized" -> activity.push(LoginScreen(activity, session))
-                // The backend is missing or still starting: retry, and let the
-                // ticker pick up the mounted state once it succeeds.
-                "not_running" -> retryStart()
+                // The backend is missing or still starting: start it, then mount
+                // for the user rather than making them press the button twice.
+                "not_running" -> retryStart(thenMount = true)
                 // Staging is missing or unwritable. That is a real local
                 // failure, so say what to do instead of retrying silently.
                 else -> showLocalError(
@@ -176,23 +186,41 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
 
         clearLocalError()
         volumeMounted = true
-        mountButton.text = "Device mounted"
-        mountButton.isEnabled = false
         volumeButton.visibility = View.VISIBLE
         // Make the provider visible to the rest of the system immediately, so
-        // the volume appears in Files/Photos without needing a reboot.
+        // the volume appears in Files/Photos without needing a reboot. The
+        // button's own label and enabled state are owned by refresh().
         NyxoDocumentsProvider.notifyRootsChanged(activity)
+        refresh()
     }
 
-    private fun retryStart() {
+    /**
+     * Starts the core off the UI thread.
+     *
+     * [thenMount] continues the Mount the user asked for once the core is up,
+     * so a cold start does not need a second press.
+     */
+    private fun retryStart(thenMount: Boolean = false) {
         Thread({
             val ok = session.start()
-            activity.runOnUiThread {
-                if (!ok) {
+            if (!ok) {
+                activity.runOnUiThread {
                     showLocalError(
                         session.lastError.ifEmpty { "The core could not be started." }
                     )
                 }
+                return@Thread
+            }
+            if (thenMount) {
+                // start() is synchronous, but the backend still needs a moment
+                // to reach Ready before mount readiness can be satisfied; the
+                // mount attempt reports not_running until then, so wait here
+                // rather than bouncing the user back to a disabled button.
+                for (i in 0 until 60) {
+                    if (session.authorized()) break
+                    Thread.sleep(500L)
+                }
+                activity.runOnUiThread { mount() }
             }
         }, "nyxo-retry-start").start()
     }
@@ -234,13 +262,23 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
             }
         }
 
+        // Mount state is derived from the core every tick rather than trusted
+        // to stay true from the one moment Mount was pressed. Being signed out
+        // or having the core stop makes the volume unreachable, so the button
+        // has to go back to "Mount device" or the user is left with a disabled
+        // button and no way to mount again.
+        val volumeLive = volumeMounted && session.isRunning && authorized
+        if (volumeMounted && !volumeLive) {
+            volumeMounted = false
+            volumeButton.visibility = View.GONE
+        }
+        mountButton.isEnabled = !volumeLive
+        mountButton.text = if (volumeLive) "Device mounted" else "Mount device"
+
         if (session.isRunning) {
             val stats = NyxoCore.stats(session.nativeHandle)
             statsLine.text = "${Format.bytes(stats.syncedBytes)} stored  ·  " +
                 "${Format.bytes(stats.pendingBytes)} waiting to upload"
-            if (volumeMounted && stats.pendingBytes == 0L) {
-                mountButton.text = "Device mounted"
-            }
         } else {
             statsLine.text = "The storage engine is not running."
         }
@@ -248,22 +286,24 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         // Never leave a stale failure on screen once things work. A failure this
         // screen raised is only cleared by an explicit success, so it stays
         // readable until the user acts on it.
-        if (localError == null && session.isRunning && session.lastError.isEmpty()
-            && !volumeMounted
-        ) {
+        val sessionError = session.lastError
+        if (sessionError.isNotEmpty()) {
+            errorLine.text = sessionError
+            errorLine.visibility = View.VISIBLE
+        } else {
             errorLine.visibility = View.GONE
         }
     }
 
     private fun showLocalError(message: String) {
         localError = message
-        errorLine.text = message
-        errorLine.visibility = View.VISIBLE
+        mountError.text = message
+        mountError.visibility = View.VISIBLE
     }
 
     private fun clearLocalError() {
         localError = null
-        errorLine.visibility = View.GONE
+        mountError.visibility = View.GONE
     }
 
     private fun confirmSignOut() {

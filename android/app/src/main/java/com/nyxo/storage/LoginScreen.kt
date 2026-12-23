@@ -59,10 +59,16 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
     private var polling = false
 
     private fun startPolling() {
-        if (polling) return
+        // A detached screen must never own the loop: render() is also called by
+        // MainActivity's ticker, so without this guard a screen that had already
+        // been popped could restart polling and keep rendering itself.
+        if (polling || !attached) return
         polling = true
         main.postDelayed(tick, POLL_MS)
     }
+
+    /** True while this screen is the attached one; see onAttached/onDetached. */
+    private var attached = false
 
     private fun stopPolling() {
         polling = false
@@ -118,9 +124,15 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
         render()
     }
 
-    override fun onAttached() = startPolling()
+    override fun onAttached() {
+        attached = true
+        startPolling()
+    }
 
-    override fun onDetached() = stopPolling()
+    override fun onDetached() {
+        attached = false
+        stopPolling()
+    }
 
     override fun refresh() = render()
 
@@ -221,10 +233,12 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
             qrLink.text = ""
         }
 
-        // Still interested while this screen is the visible one; the next tick
-        // re-arms the loop. Posting unconditionally is correct here because the
-        // loop is only ever owned by startPolling/stopPolling.
-        main.postDelayed(tick, POLL_MS)
+        // Re-arm only while this screen still owns the loop. MainActivity's
+        // one-second ticker also calls refresh() -> render() on whichever screen
+        // is on top, so posting unconditionally here would re-arm a loop that
+        // stopPolling() had just cancelled - once per ticker tick, forever, even
+        // after the user signed in and this screen was detached.
+        if (polling) main.postDelayed(tick, POLL_MS)
     }
 
     /** Hides every control that only makes sense for a specific prompt. */

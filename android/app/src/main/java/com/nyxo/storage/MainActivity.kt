@@ -8,6 +8,11 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.updatePadding
+import kotlin.math.max
 
 /**
  * The single activity.
@@ -49,8 +54,36 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         session = (application as NyxoApplication).session
 
+        // Edge-to-edge, done explicitly rather than left to the platform.
+        // targetSdk 35 forces it on Android 15+, so without this the window is
+        // edge-to-edge there and normally inset on older versions - the same
+        // screen would be laid out two different ways. Opting in everywhere and
+        // applying the insets by hand makes the layout identical on both, and
+        // lets the black background run under the bars instead of leaving a
+        // differently coloured strip.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+
         root = FrameLayout(this).apply { setBackgroundColor(NyxoTheme.BACKGROUND) }
         setContentView(root)
+
+        // Pad the content by the system bars and the display cutout, and by the
+        // keyboard when it is open. Without this the 40sp "Dashboard" title is
+        // drawn underneath the status bar and the login field is covered by the
+        // keyboard. max(), not a sum, because the keyboard inset already
+        // includes the navigation bar.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.updatePadding(
+                left = bars.left,
+                top = bars.top,
+                right = bars.right,
+                bottom = max(bars.bottom, ime.bottom)
+            )
+            insets
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

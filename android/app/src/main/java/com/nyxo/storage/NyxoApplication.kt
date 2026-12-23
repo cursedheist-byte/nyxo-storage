@@ -18,6 +18,10 @@ class NyxoApplication : Application() {
     lateinit var session: NyxoSession
         private set
 
+    /** The engine settings the Settings screen edits; read at start(). */
+    lateinit var engineSettings: EngineSettings
+        private set
+
     override fun onCreate() {
         super.onCreate()
 
@@ -25,9 +29,11 @@ class NyxoApplication : Application() {
         // gitignored local.properties at build time (the Android counterpart of
         // desktop/scripts/telegram.local.bat). They identify the application to
         // Telegram; they are not a user login.
+        engineSettings = EngineSettings(this)
         session = NyxoSession(
             dataDir = java.io.File(filesDir, "nyxo"),
             keyStore = MasterKeyStore(this),
+            settings = engineSettings,
             apiId = BuildConfig.NYXO_TG_API_ID,
             apiHash = BuildConfig.NYXO_TG_API_HASH
         )
