@@ -38,15 +38,33 @@ if(MSVC)
 endif()
 
 # ---- core library (no heavy dependencies) ----
+#
+# The platform-neutral half of NYXO lives in ../shared: the storage engine,
+# metadata store, chunker, TDLib client and the platform abstraction. The same
+# sources are compiled for Windows here and for Android in ../android, so there
+# is one implementation of the storage semantics, not two.
+set(NYXO_SHARED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../shared)
+
+file(GLOB_RECURSE NYXO_SHARED_CORE_SRC CONFIGURE_DEPENDS
+    ${NYXO_SHARED_DIR}/src/core/*.cpp
+    ${NYXO_SHARED_DIR}/src/metadata/*.cpp
+    ${NYXO_SHARED_DIR}/src/storage/*.cpp
+    ${NYXO_SHARED_DIR}/src/security/*.cpp)
+
 file(GLOB_RECURSE NYXO_CORE_SRC CONFIGURE_DEPENDS
     src/core/*.cpp src/metadata/*.cpp src/cache/*.cpp
     src/storage/*.cpp src/transfer/*.cpp src/security/*.cpp
     src/performance/*.cpp src/app/settings.cpp src/app/prerequisites.cpp)
-add_library(nyxo_core STATIC ${NYXO_CORE_SRC})
+
+add_library(nyxo_core STATIC
+    ${NYXO_SHARED_CORE_SRC}
+    ${NYXO_CORE_SRC}
+    ${NYXO_SHARED_DIR}/platform/windows/platform_windows.cpp)
 nyxo_warnings(nyxo_core)
 target_include_directories(nyxo_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${NYXO_SHARED_DIR}/include)
 target_link_libraries(nyxo_core PUBLIC nyxo_sqlite bcrypt crypt32 advapi32 version winhttp shell32)
 target_compile_definitions(nyxo_core PUBLIC
     NYXO_VIRTUAL_CAPACITY_DEFAULT=1000000000000000ULL)
@@ -54,10 +72,13 @@ target_compile_definitions(nyxo_core PUBLIC
 # ---- telegram backend (optional) ----
 if(NYXO_ENABLE_TELEGRAM)
     file(GLOB_RECURSE NYXO_TG_SRC CONFIGURE_DEPENDS src/telegram/*.cpp)
-    add_library(nyxo_telegram STATIC ${NYXO_TG_SRC})
+    add_library(nyxo_telegram STATIC
+        ${NYXO_SHARED_DIR}/src/telegram/tdlib_client.cpp
+        ${NYXO_TG_SRC})
     nyxo_warnings(nyxo_telegram)
     target_include_directories(nyxo_telegram PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${NYXO_SHARED_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
     # tdjson is bound at runtime with LoadLibrary, so no import library is needed.
     target_link_libraries(nyxo_telegram PUBLIC nyxo_core)

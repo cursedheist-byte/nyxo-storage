@@ -1,16 +1,8 @@
 #include "nyxo/telegram/tdlib_client.h"
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
 #include <nlohmann/json.hpp>
 
-#include "nyxo/env.h"
+#include "nyxo/platform/platform.h"
 
 #include <algorithm>
 #include <array>
@@ -34,35 +26,51 @@ using json = nlohmann::json;
 using namespace std::chrono_literals;
 
 // ---------------------------------------------------------------------------
-// tdjson.dll dynamic binding (the NuGet package ships the DLL, no import lib)
+// tdjson dynamic binding
+//
+// TDLib ships as a bare shared library with no import library on either
+// platform: Windows loads tdjson.dll, Android loads the libtdjson.so bundled in
+// the APK. Both go through the portable loader in nyxo/platform/platform.h, so
+// the client itself is identical on the two systems.
 // ---------------------------------------------------------------------------
 namespace {
 
 struct TdjsonApi {
-    HMODULE module = nullptr;
+    platform::LibraryHandle module = nullptr;
     void* (*create)() = nullptr;
     void (*send)(void*, const char*) = nullptr;
     const char* (*receive)(void*, double) = nullptr;
     void (*destroy)(void*) = nullptr;
     const char* (*execute)(void*, const char*) = nullptr;
 
+    // The Windows build ships tdjson.dll next to nyxo.exe; the Android build
+    // packages libtdjson.so in the APK's native library directory.
+    static constexpr const char* kLibraryName =
+#if defined(__ANDROID__)
+        "libtdjson.so";
+#else
+        "tdjson.dll";
+#endif
+
     bool load(std::string* error) {
         if (module != nullptr) return true;
-        module = LoadLibraryW(L"tdjson.dll");
-        if (module == nullptr) {
-            if (error) {
-                *error = std::format("tdjson.dll could not be loaded (Win32 error {})",
-                                     GetLastError());
-            }
-            return false;
-        }
-        create = reinterpret_cast<decltype(create)>(GetProcAddress(module, "td_json_client_create"));
-        send = reinterpret_cast<decltype(send)>(GetProcAddress(module, "td_json_client_send"));
-        receive = reinterpret_cast<decltype(receive)>(GetProcAddress(module, "td_json_client_receive"));
-        destroy = reinterpret_cast<decltype(destroy)>(GetProcAddress(module, "td_json_client_destroy"));
-        execute = reinterpret_cast<decltype(execute)>(GetProcAddress(module, "td_json_client_execute"));
+        module = platform::openLibrary(kLibraryName, error);
+        if (module == nullptr) return false;
+        create = reinterpret_cast<decltype(create)>(
+            platform::librarySymbol(module, "td_json_client_create"));
+        send = reinterpret_cast<decltype(send)>(
+            platform::librarySymbol(module, "td_json_client_send"));
+        receive = reinterpret_cast<decltype(receive)>(
+            platform::librarySymbol(module, "td_json_client_receive"));
+        destroy = reinterpret_cast<decltype(destroy)>(
+            platform::librarySymbol(module, "td_json_client_destroy"));
+        execute = reinterpret_cast<decltype(execute)>(
+            platform::librarySymbol(module, "td_json_client_execute"));
         if (!create || !send || !receive || !destroy || !execute) {
-            if (error) *error = "tdjson.dll does not export the expected td_json_client_* symbols";
+            if (error) {
+                *error = std::string(kLibraryName) +
+                         " does not export the expected td_json_client_* symbols";
+            }
             return false;
         }
         return true;
@@ -538,9 +546,17 @@ TdlibClient::TdlibClient() : impl_(std::make_unique<Impl>()) {}
 TdlibClient::~TdlibClient() { stop(); }
 
 std::string TdlibClient::defaultDataRoot() {
-    if (const auto env = nyxo::envVar("NYXO_DATA_DIR"); !env.empty()) return env;
-    if (const auto local = nyxo::envVar("LOCALAPPDATA"); !local.empty()) return local + "\\NYXO";
+    if (const auto env = platform::environmentVariable("NYXO_DATA_DIR"); !env.empty()) return env;
+#if defined(__ANDROID__)
+    // The JNI entry point always passes an explicit data directory taken from
+    // Context.getFilesDir(); this fallback only keeps the core self-contained.
     return "NYXO-data";
+#else
+    if (const auto local = platform::environmentVariable("LOCALAPPDATA"); !local.empty()) {
+        return local + "\\NYXO";
+    }
+    return "NYXO-data";
+#endif
 }
 
 bool TdlibClient::start(const BackendConfig& config, std::string* error) {
