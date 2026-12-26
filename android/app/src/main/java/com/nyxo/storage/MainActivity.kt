@@ -25,7 +25,7 @@ import kotlin.math.max
  * none of that: the activity reads the already-running session and swaps views.
  *
  * Navigation mirrors the desktop exactly: Home (status + connect + mount) ->
- * Volume (the mounted 1 PB "SD card") -> Browser (files inside it), plus Login
+ * Volume (the mounted 1 PB virtual volume) -> Browser (files inside it), plus Login
  * and Settings pushed on top.
  */
 class MainActivity : AppCompatActivity() {

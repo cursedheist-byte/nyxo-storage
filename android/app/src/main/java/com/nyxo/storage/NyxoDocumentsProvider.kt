@@ -15,9 +15,10 @@ import java.io.IOException
  *
  * This is the Android equivalent of the desktop's mounted drive letter. WinFsp
  * gives Windows a filesystem at N:; Android has no writable kernel mount for an
- * app, so the supported mechanism is a DocumentsProvider, which makes the
- * volume appear in Files, the system picker and any app that browses storage.
- * The 1 PB capacity is reported as the root's total size and free space.
+ * app, so the supported mechanism is a DocumentsProvider, which exposes the
+ * volume to the system picker and file managers that browse document
+ * providers. The 1 PB capacity is reported as the root's total size and free
+ * space.
  *
  * Every operation goes to the same native engine the desktop uses, so a file
  * saved here is sealed, chunked, uploaded and recoverable identically.
@@ -38,11 +39,13 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         /**
          * `DocumentsContract.Root.FLAG_REMOVABLE_SD` (1 << 18).
          *
-         * Hidden from the public SDK, but system file managers read the bit
-         * straight out of the roots cursor: AOSP DocumentsUI's RootInfo.isSd()
-         * turns it into TYPE_SD, which places the root among the storage
-         * devices (next to Internal storage and any real SD card) with the
-         * system SD-card icon instead of burying it under "Other storage".
+         * Hidden from the public SDK. AOSP DocumentsUI's RootInfo.isSd() reads
+         * the bit from the roots cursor, maps it to TYPE_SD and shows the root
+         * among storage devices with the system SD-card icon. Files by Google
+         * does not use it: its All storage cards come only from StorageManager
+         * volumes, and every third-party provider is listed under Other
+         * storage. Kept so AOSP-based file managers can place the volume
+         * alongside Internal storage and real SD cards.
          */
         private const val ROOT_FLAG_REMOVABLE_SD = 1 shl 18
 

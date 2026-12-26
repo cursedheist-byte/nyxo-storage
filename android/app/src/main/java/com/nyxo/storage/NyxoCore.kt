@@ -90,7 +90,7 @@ object NyxoCore {
     external fun nativeLogOut(handle: Long)
 
     // ---- volume -----------------------------------------------------------
-    /** Virtual capacity in bytes: one petabyte, shown as an SD-card volume. */
+    /** Virtual capacity in bytes: one petabyte, exposed as the provider volume. */
     external fun nativeVirtualCapacity(): Long
 
     /**

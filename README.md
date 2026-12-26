@@ -98,13 +98,25 @@ The build is `arm64-v8a`, which is every phone from roughly 2017 onwards. It
 needs **Android 8.0** or newer (`minSdk 26`). The app asks for internet access
 and nothing else: no storage permission, no contacts, no location.
 
-Once connected, press **Mount device**. The 1 PB volume is then listed in Files
-among the storage devices with the system's SD-card icon — not under "Other
-storage" — and is available in the system file picker and every app that
-browses storage. **Open in Files** jumps straight to it in the phone's own file
-manager instead of opening an in-app browser. Android has no writable kernel
-mount for an ordinary app, so this Storage Access Framework volume is how the
-drive becomes system-wide storage.
+Once connected, press **Mount device**. The 1 PB volume is exposed to Android as
+a Storage Access Framework provider, so it is available in the system file
+picker and in file managers that browse document providers. **Open in Files**
+opens the provider root directly in the phone's document browser instead of an
+in-app browser. Android has no writable kernel mount for an ordinary app, so
+this provider is how the drive becomes available outside NYXO.
+
+One limit is worth stating plainly: **Files by Google** (the file manager whose
+Browse screen shows Categories, Collections and All storage with Internal
+storage, SD card and Other storage) builds the All storage cards only from
+`StorageManager` system volumes. It lists every third-party document provider
+inside **Other storage**, and no provider column or root flag can add a card
+beside Internal storage or an SD card. Its current release
+(`com.google.android.apps.nbu.files` 1.13615) was inspected to confirm this;
+tapping a third-party provider there also launches that provider's app rather
+than browsing its files in place. The provider still sets
+`FLAG_REMOVABLE_SD`, so file managers built on AOSP DocumentsUI (which honour
+that flag) can show the root among storage devices. The 1 PB figure is a quota,
+not physical storage.
 
 ## Encryption and key management
 

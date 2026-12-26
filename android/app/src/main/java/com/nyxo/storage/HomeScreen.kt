@@ -15,9 +15,9 @@ import android.widget.TextView
  * This is the Android counterpart of the desktop dashboard. The one deliberate
  * difference is what "mounted" means: on Windows the engine exposes a drive
  * letter through WinFsp, while here the engine exposes the same one-petabyte
- * volume through the app's Storage Access Framework document provider, so other
- * apps still see it as removable storage. Both paths use the identical storage
- * engine underneath.
+ * volume through the app's Storage Access Framework document provider, so the
+ * system file picker and file managers can browse it. Both paths use the
+ * identical storage engine underneath.
  */
 class HomeScreen(activity: MainActivity, session: NyxoSession) :
     MainActivity.Screen(activity, session) {
@@ -95,7 +95,7 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         telegramCard.addView(connectButton)
         column.addView(telegramCard)
 
-        // ---- Mount card: the 1 PB SD-card volume ---------------------------
+        // ---- Mount card: the 1 PB virtual volume ----------------------------
         val mountCard = NyxoTheme.column(ctx).apply {
             background = NyxoTheme.card(ctx)
             setPadding(NyxoTheme.dp(ctx, 20), NyxoTheme.dp(ctx, 20),
@@ -112,9 +112,11 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
             NyxoTheme.label(
                 ctx,
                 Format.capacityExact(session.virtualCapacity()) + " virtual capacity, "
-                    + "presented to Android as removable SD-card storage. Files are "
-                    + "uploaded as you write them and fetched again when read, so the "
-                    + "capacity is a limit, not reserved space on Telegram.",
+                    + "exposed to Android as a document provider for the system file "
+                    + "picker and file managers. Files by Google lists third-party "
+                    + "providers under Other storage, not as Internal storage or an "
+                    + "SD card. Files upload as you write them and fetch again when "
+                    + "read; the capacity is a limit, not reserved space on Telegram.",
                 13f, NyxoTheme.TEXT_SECONDARY
             ).apply { layoutParams = NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 6)) }
         )
@@ -161,12 +163,11 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
     private fun rootId(): Long = 1L
 
     /**
-     * Opens the mounted volume in the phone's own file manager instead of the
-     * in-app browser. The provider root URI with the root MIME type is the
-     * entry point system DocumentsUI registers for ACTION_VIEW, so the files
-     * are browsed in the same storage UI as internal storage and any SD card.
-     * Only a device with no system document browser falls back to the in-app
-     * browser, rather than leaving the button dead.
+     * Opens the mounted volume in the phone's own document browser instead of
+     * the in-app browser. The provider root URI with the root MIME type is the
+     * entry point file managers register for ACTION_VIEW. Only a device with no
+     * system document browser falls back to the in-app browser, rather than
+     * leaving the button dead.
      */
     private fun openInFiles() {
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -219,8 +220,8 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         volumeMounted = true
         volumeButton.visibility = View.VISIBLE
         // Make the provider visible to the rest of the system immediately, so
-        // the volume appears in Files/Photos without needing a reboot. The
-        // button's own label and enabled state are owned by refresh().
+        // file pickers and document browsers see the new root without a reboot.
+        // The button's own label and enabled state are owned by refresh().
         NyxoDocumentsProvider.notifyRootsChanged(activity)
         refresh()
     }

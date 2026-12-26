@@ -31,8 +31,8 @@
             </intent-filter>
         </activity>
 
-        <!-- Makes the 1 PB NYXO volume appear in Files and every document
-             picker, the Android counterpart of the desktop's mounted drive. -->
+        <!-- Makes the 1 PB NYXO volume available to document pickers and file
+             managers as a provider, the Android counterpart of the mounted drive. -->
         <provider
             android:name=".NyxoDocumentsProvider"
             android:authorities="com.nyxo.storage.documents"
