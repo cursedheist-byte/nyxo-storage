@@ -35,6 +35,17 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         /** The metadata store's root directory id (nyxo::metadata::kRootId). */
         const val ROOT_DOCUMENT_NODE = 1L
 
+        /**
+         * `DocumentsContract.Root.FLAG_REMOVABLE_SD` (1 << 18).
+         *
+         * Hidden from the public SDK, but system file managers read the bit
+         * straight out of the roots cursor: AOSP DocumentsUI's RootInfo.isSd()
+         * turns it into TYPE_SD, which places the root among the storage
+         * devices (next to Internal storage and any real SD card) with the
+         * system SD-card icon instead of burying it under "Other storage".
+         */
+        private const val ROOT_FLAG_REMOVABLE_SD = 1 shl 18
+
         /** ID encoding for a metadata node: "nyxo:<decimal id>". */
         private const val ID_PREFIX = "nyxo:"
 
@@ -82,6 +93,7 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         DocumentsContract.Root.COLUMN_ICON,
         DocumentsContract.Root.COLUMN_FLAGS,
         DocumentsContract.Root.COLUMN_AVAILABLE_BYTES,
+        DocumentsContract.Root.COLUMN_CAPACITY_BYTES,
         DocumentsContract.Root.COLUMN_MIME_TYPES
     )
 
@@ -127,9 +139,11 @@ class NyxoDocumentsProvider : DocumentsProvider() {
             add(android.R.drawable.ic_menu_upload)                // ICON
             add(                                                  // FLAGS
                 DocumentsContract.Root.FLAG_SUPPORTS_CREATE or
-                    DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD
+                    DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD or
+                    ROOT_FLAG_REMOVABLE_SD
             )
             add(available)                                        // AVAILABLE_BYTES
+            add(capacity)                                         // CAPACITY_BYTES
             add("*/*")                                            // MIME_TYPES
         }
         return result

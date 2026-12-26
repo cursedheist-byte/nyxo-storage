@@ -1,5 +1,8 @@
 package com.nyxo.storage
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.provider.DocumentsContract
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -135,10 +138,10 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         }
         mountCard.addView(mountButton)
 
-        volumeButton = NyxoTheme.secondaryButton(ctx, "Open device storage").apply {
+        volumeButton = NyxoTheme.secondaryButton(ctx, "Open in Files").apply {
             visibility = View.GONE
             layoutParams = NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10))
-            setOnClickListener { activity.push(BrowserScreen(activity, session, rootId(), "Device storage")) }
+            setOnClickListener { openInFiles() }
         }
         mountCard.addView(volumeButton)
         column.addView(mountCard)
@@ -156,6 +159,34 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
 
     /** Root directory id, matching nyxo::metadata::kRootId. */
     private fun rootId(): Long = 1L
+
+    /**
+     * Opens the mounted volume in the phone's own file manager instead of the
+     * in-app browser. The provider root URI with the root MIME type is the
+     * entry point system DocumentsUI registers for ACTION_VIEW, so the files
+     * are browsed in the same storage UI as internal storage and any SD card.
+     * Only a device with no system document browser falls back to the in-app
+     * browser, rather than leaving the button dead.
+     */
+    private fun openInFiles() {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(
+                DocumentsContract.buildRootUri(
+                    NyxoDocumentsProvider.AUTHORITY, NyxoDocumentsProvider.ROOT_ID
+                ),
+                DocumentsContract.Root.MIME_TYPE_ITEM
+            )
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        try {
+            activity.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            activity.push(BrowserScreen(activity, session, rootId(), "Device storage"))
+        }
+    }
 
     private fun mount() {
         val readiness = session.mountReadiness()

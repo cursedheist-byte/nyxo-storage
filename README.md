@@ -98,10 +98,13 @@ The build is `arm64-v8a`, which is every phone from roughly 2017 onwards. It
 needs **Android 8.0** or newer (`minSdk 26`). The app asks for internet access
 and nothing else: no storage permission, no contacts, no location.
 
-Once connected, press **Mount device**. The 1 PB volume then appears in Files,
-in the system file picker and in every app that browses storage, the same way an
-SD card does. Android has no writable kernel mount for an ordinary app, so this
-Storage Access Framework volume is how the drive becomes system-wide storage.
+Once connected, press **Mount device**. The 1 PB volume is then listed in Files
+among the storage devices with the system's SD-card icon — not under "Other
+storage" — and is available in the system file picker and every app that
+browses storage. **Open in Files** jumps straight to it in the phone's own file
+manager instead of opening an in-app browser. Android has no writable kernel
+mount for an ordinary app, so this Storage Access Framework volume is how the
+drive becomes system-wide storage.
 
 ## Encryption and key management
 

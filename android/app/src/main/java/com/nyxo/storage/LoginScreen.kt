@@ -188,33 +188,39 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
         }
 
         // Re-label the form only when the prompt actually changes, so polling
-        // never clears a half-typed phone number or code.
+        // never clears a half-typed phone number or code. The input type is set
+        // here for the same reason: TextView.setInputType() calls
+        // InputMethodManager.restartInput() even when the type is unchanged, so
+        // assigning it from every poll tick restarted the keyboard twice a
+        // second (LoginScreen's own 700 ms poll plus the activity's 1 s ticker)
+        // and swallowed every typed key. Only paste, which edits the Editable
+        // directly, still got through.
         if (shownPrompt != prompt) {
             shownPrompt = prompt
             field.setText("")
             secondaryField.setText("")
             error.visibility = View.GONE
+
+            field.inputType = when (prompt) {
+                "phone" -> InputType.TYPE_CLASS_PHONE
+                "code", "email_code" -> InputType.TYPE_CLASS_NUMBER
+                "password" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                "email" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                else -> InputType.TYPE_CLASS_TEXT
+            }
+            field.hint = when (prompt) {
+                "phone" -> "+15551234567"
+                "code", "email_code" -> "12345"
+                "password" -> "Password"
+                "email" -> "you@example.com"
+                "registration" -> "First name"
+                else -> ""
+            }
         }
 
         val needsInput = prompt in setOf("phone", "code", "password", "email", "email_code", "registration")
         field.visibility = if (needsInput) View.VISIBLE else View.GONE
         primary.visibility = if (needsInput) View.VISIBLE else View.GONE
-
-        field.inputType = when (prompt) {
-            "phone" -> InputType.TYPE_CLASS_PHONE
-            "code", "email_code" -> InputType.TYPE_CLASS_NUMBER
-            "password" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            "email" -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-            else -> InputType.TYPE_CLASS_TEXT
-        }
-        field.hint = when (prompt) {
-            "phone" -> "+15551234567"
-            "code", "email_code" -> "12345"
-            "password" -> "Password"
-            "email" -> "you@example.com"
-            "registration" -> "First name"
-            else -> ""
-        }
         secondaryField.visibility =
             if (prompt == "registration") View.VISIBLE else View.GONE
 
