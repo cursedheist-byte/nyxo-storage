@@ -108,7 +108,7 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         mountCard.addView(
             NyxoTheme.label(
                 ctx,
-                Format.capacityExact(NyxoCore.nativeVirtualCapacity()) + " virtual capacity, "
+                Format.capacityExact(session.virtualCapacity()) + " virtual capacity, "
                     + "presented to Android as removable SD-card storage. Files are "
                     + "uploaded as you write them and fetched again when read, so the "
                     + "capacity is a limit, not reserved space on Telegram.",
@@ -158,7 +158,7 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
     private fun rootId(): Long = 1L
 
     private fun mount() {
-        val readiness = NyxoCore.nativeMountReadiness(session.nativeHandle)
+        val readiness = session.mountReadiness()
         val parts = readiness.split('|', limit = 2)
         val state = parts.getOrElse(0) { "error" }
         val detail = parts.getOrElse(1) { "" }

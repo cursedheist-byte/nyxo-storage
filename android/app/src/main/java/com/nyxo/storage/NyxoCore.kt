@@ -16,6 +16,27 @@ package com.nyxo.storage
 object NyxoCore {
 
     /**
+     * Non-null when `libnyxo.so` could not be loaded (wrong ABI, damaged
+     * install). Captured instead of thrown so a device that cannot load the
+     * bridge reports an error on screen instead of dying at launch.
+     */
+    @Volatile
+    var loadError: String? = null
+        private set
+
+    init {
+        // libnyxo.so is where every external fun below is implemented. Nothing
+        // else in the app loads it, and without this call the first native
+        // call throws UnsatisfiedLinkError on the "nyxo-start" worker thread,
+        // which kills the whole process before the first screen appears.
+        try {
+            System.loadLibrary("nyxo")
+        } catch (error: Throwable) {
+            loadError = error.message ?: error.javaClass.name
+        }
+    }
+
+    /**
      * Progress callback for transfers. Invoked from the engine's own worker
      * thread, so implementations must not touch views directly.
      */

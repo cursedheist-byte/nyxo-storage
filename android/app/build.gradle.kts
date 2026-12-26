@@ -75,6 +75,18 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("main") {
+            // libtdjson.so is loaded with dlopen at run time. Packaging it as a
+            // jniLib (in addition to the CMake IMPORTED target that orders the
+            // build) makes the APK always contain it: AGP's CMake link-line
+            // scan drops the library when the checkout path contains spaces
+            // ("Default Project"), which silently produced an APK without
+            // TDLib. Same layout AGP expects: <abi>/libtdjson.so.
+            jniLibs.srcDir(rootProject.file("../prebuilt/tdlib"))
+        }
+    }
+
     lint {
         // A missing credential is a configuration state the app reports at run
         // time, not a build error, so lint must not fail the release build.

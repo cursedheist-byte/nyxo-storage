@@ -56,16 +56,27 @@ class NyxoSession(
             return false
         }
 
-        if (handle == 0L) {
-            handle = NyxoCore.nativeCreate()
-            if (handle == 0L) {
-                lastError = "The native core could not be created (out of memory)."
+        // This runs on a plain Thread started from Application.onCreate. An
+        // exception escaping it reaches the default uncaught-exception handler,
+        // which kills the process: the crash-on-open users saw when the native
+        // library was not loaded. Every failure here (missing library, Keystore
+        // refusal, JNI error, out of memory) must end in lastError so Home can
+        // show it with a Retry action instead of taking the app down.
+        try {
+            NyxoCore.loadError?.let { reason ->
+                lastError = "The native core could not be loaded: $reason"
                 return false
             }
-        }
 
-        val ok = try {
-            NyxoCore.nativeStart(
+            if (handle == 0L) {
+                handle = NyxoCore.nativeCreate()
+                if (handle == 0L) {
+                    lastError = "The native core could not be created (out of memory)."
+                    return false
+                }
+            }
+
+            val ok = NyxoCore.nativeStart(
                 handle,
                 dataDir.absolutePath,
                 apiId,
@@ -78,18 +89,45 @@ class NyxoSession(
                 settings.uploadConcurrency,
                 null
             )
-        } catch (e: Throwable) {
-            lastError = e.message ?: "The core could not be started."
-            false
-        }
 
-        if (!ok) {
-            lastError = NyxoCore.nativeLastError(handle).ifEmpty { "The core failed to start." }
+            if (!ok) {
+                lastError = NyxoCore.nativeLastError(handle).ifEmpty { "The core failed to start." }
+                return false
+            }
+            started = true
+            lastError = ""
+            return true
+        } catch (error: Throwable) {
+            lastError = error.message?.takeIf { it.isNotBlank() }
+                ?: "The native core could not be started (${error.javaClass.simpleName})."
             return false
         }
-        started = true
-        lastError = ""
-        return true
+    }
+
+    /**
+     * The volume capacity shown on Home. Falls back to the 1 PB constant the
+     * native side advertises when the library is unavailable, so drawing the
+     * first screen can never be the thing that crashes.
+     */
+    fun virtualCapacity(): Long = try {
+        NyxoCore.nativeVirtualCapacity()
+    } catch (_: Throwable) {
+        FALLBACK_VIRTUAL_CAPACITY
+    }
+
+    /**
+     * What "Mount device" would need, as "ready|..." or "reason|explanation".
+     * A handle that was never created is reported as not running so the tap
+     * starts the core instead of failing with a generic error.
+     */
+    fun mountReadiness(): String {
+        val current = handle
+        if (current == 0L) return "not_running|The storage engine is not running yet."
+        return try {
+            NyxoCore.nativeMountReadiness(current)
+        } catch (_: Throwable) {
+            "error|The native core could not be loaded."
+        }
     }
 
     @Synchronized
@@ -125,4 +163,9 @@ class NyxoSession(
     fun account(): String = if (!started) "" else NyxoCore.nativeAccount(handle)
 
     fun authorized(): Boolean = authState() == "ready"
+
+    private companion object {
+        /** Matches nyxo::kMaxVirtualCapacity (nyxo/version.h) and kVirtualCapacity in nyxo_jni.cpp. */
+        const val FALLBACK_VIRTUAL_CAPACITY = 1_000_000_000_000_000L
+    }
 }
