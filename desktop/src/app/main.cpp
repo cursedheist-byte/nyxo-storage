@@ -62,7 +62,8 @@ constexpr const char* kUsage =
     "  nyxo help | --version\n"
     "\n"
     "ctl commands: status, put, get, ls, stat, rm, mkdir, check,\n"
-    "              recovery-create, recovery-restore\n"
+    "              recovery-create, recovery-restore,\n"
+    "              vault-save, vault-restore\n"
     "Run `nyxo ctl` with no arguments for the full storage CLI help.\n";
 
 // The sub-tools index their own arguments from argv[1], exactly as they did

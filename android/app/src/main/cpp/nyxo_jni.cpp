@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,7 @@
 #include "nyxo/storage/engine.h"
 #include "nyxo/telegram/backend.h"
 #include "nyxo/telegram/tdlib_client.h"
+#include "nyxo/vault/vault.h"
 #include "nyxo/version.h"
 
 #define NYXO_LOG_TAG "NYXO"
@@ -78,11 +80,14 @@ struct EngineHandle {
     std::unique_ptr<nyxo::telegram::TelegramBackend> backend;
     std::unique_ptr<nyxo::storage::StorageEngine> engine;
 
-    // Parameters captured at start() so reconnects and recoveries keep using
-    // the same directories and key.
-    std::string dataDir;
+    // Parameters captured at start() so reconnects, scope switches, vault key
+    // adoption and recoveries keep using the same directories and key.
+    std::string dataDir;     // device root: TDLib session, vault temp, settings
+    std::string accountRoot; // open account scope (legacy root or accounts/<id>)
     std::string stagingDir;
     nyxo::security::MasterKey key{};
+    std::size_t ramCacheBytes = 0;
+    std::size_t uploadConcurrency = 0;
 
     // The UI polls lastError() from the main thread once a second. It must not
     // contend with the lifecycle mutex, which is held for the whole (slow)
@@ -94,6 +99,14 @@ struct EngineHandle {
 
     /** Guards the pointers below and every lifecycle transition. */
     std::mutex mu;
+
+    // Reader/writer gate for the pointers and parameters above. Ordinary
+    // engine operations and status reads take it shared; start/stop, an
+    // account-scope switch and vault key adoption take it exclusively while
+    // they replace the store, engine or key. Lock order is always mu first,
+    // then dataMu; operations take only dataMu. Status polls use try_lock so
+    // the UI thread never waits behind a transition.
+    mutable std::shared_mutex dataMu;
 
     void setError(std::string text) {
         std::lock_guard<std::mutex> lock(errorMu);
@@ -118,6 +131,7 @@ struct EngineHandle {
         if (backend) backend->stop();
         backend.reset();
         store.reset();
+        key.wipe();
     }
 };
 
@@ -125,19 +139,13 @@ EngineHandle* fromHandle(jlong handle) {
     return reinterpret_cast<EngineHandle*>(static_cast<std::intptr_t>(handle));
 }
 
-nyxo::telegram::BackendError parseErrorName(const std::string& name) {
-    if (name == "none") return nyxo::telegram::BackendError::None;
-    if (name == "not_authorized") return nyxo::telegram::BackendError::NotAuthorized;
-    if (name == "not_connected") return nyxo::telegram::BackendError::NotConnected;
-    if (name == "not_found") return nyxo::telegram::BackendError::NotFound;
-    if (name == "rate_limited") return nyxo::telegram::BackendError::RateLimited;
-    if (name == "unauthorized") return nyxo::telegram::BackendError::Unauthorized;
-    if (name == "cancelled") return nyxo::telegram::BackendError::Cancelled;
-    if (name == "io") return nyxo::telegram::BackendError::Io;
-    if (name == "remote") return nyxo::telegram::BackendError::Remote;
-    if (name == "timeout") return nyxo::telegram::BackendError::Timeout;
-    if (name == "unavailable") return nyxo::telegram::BackendError::Unavailable;
-    return nyxo::telegram::BackendError::Unknown;
+// Wipes a secret string's bytes before it is released. The compiler may not
+// elide writes through a volatile pointer, unlike memset on a dead string.
+void wipeString(std::string& text) {
+    if (text.empty()) return;
+    volatile char* bytes = const_cast<volatile char*>(text.data());
+    for (std::size_t i = 0; i < text.size(); ++i) bytes[i] = 0;
+    text.clear();
 }
 
 // Attaches the calling thread to the JVM for the duration of a scope. The
@@ -171,6 +179,54 @@ private:
     bool* attached_ = nullptr;
 };
 
+// Installs the engine's progress callback if Kotlin registered a listener.
+// Shared by start() and by scope/key restarts so a progress listener keeps
+// working after the engine is replaced in place.
+void installProgressListener(EngineHandle* handle, nyxo::storage::StorageEngine& engine) {
+    if (handle->listener == nullptr || handle->onProgress == nullptr) return;
+    engine.setProgressCallback([handle](const nyxo::telegram::TransferProgress& p) {
+        if (handle->listener == nullptr || handle->onProgress == nullptr) return;
+        bool attached = false;
+        ScopedEnv scoped(handle->vm, &attached);
+        if (scoped.get() == nullptr) return;
+        scoped.get()->CallVoidMethod(handle->listener, handle->onProgress,
+                                     static_cast<jlong>(p.transferred),
+                                     static_cast<jlong>(p.total),
+                                     static_cast<jlong>(0));
+        if (scoped.get()->ExceptionCheck()) scoped.get()->ExceptionClear();
+    });
+}
+
+// Builds the engine configuration used for the current handle state. Callers
+// pass the key explicitly so the initial start and the vault key adoption can
+// each use their own key without racing another thread through handle->key.
+nyxo::storage::EngineConfig makeEngineConfig(const EngineHandle& handle,
+                                             const std::filesystem::path& stagingDir,
+                                             const nyxo::security::MasterKey& key) {
+    nyxo::storage::EngineConfig cfg;
+    cfg.stagingDir = stagingDir;
+    cfg.key = key;
+    cfg.autoRecover = true;
+    if (handle.ramCacheBytes >= 8ull * 1024ull * 1024ull) cfg.ramCacheBytes = handle.ramCacheBytes;
+    if (handle.uploadConcurrency >= 1) cfg.uploadConcurrency = handle.uploadConcurrency;
+    return cfg;
+}
+
+nyxo::telegram::BackendError parseErrorName(const std::string& name) {
+    if (name == "none") return nyxo::telegram::BackendError::None;
+    if (name == "not_authorized") return nyxo::telegram::BackendError::NotAuthorized;
+    if (name == "not_connected") return nyxo::telegram::BackendError::NotConnected;
+    if (name == "not_found") return nyxo::telegram::BackendError::NotFound;
+    if (name == "rate_limited") return nyxo::telegram::BackendError::RateLimited;
+    if (name == "unauthorized") return nyxo::telegram::BackendError::Unauthorized;
+    if (name == "cancelled") return nyxo::telegram::BackendError::Cancelled;
+    if (name == "io") return nyxo::telegram::BackendError::Io;
+    if (name == "remote") return nyxo::telegram::BackendError::Remote;
+    if (name == "timeout") return nyxo::telegram::BackendError::Timeout;
+    if (name == "unavailable") return nyxo::telegram::BackendError::Unavailable;
+    return nyxo::telegram::BackendError::Unknown;
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -191,8 +247,11 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeDestroy(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
     if (handle == nullptr) return;
-    if (handle->listener != nullptr) env->DeleteGlobalRef(handle->listener);
+    // Stop the engine and backend before releasing the global listener
+    // reference, so no worker callback can reach a deleted Java object.
+    jobject listener = handle->listener;
     delete handle;
+    if (listener != nullptr) env->DeleteGlobalRef(listener);
 }
 
 // One-call probe used by the app's self-check screen and by the instrumentation
@@ -263,13 +322,14 @@ Java_com_nyxo_storage_NyxoCore_nativeSelfCheck(JNIEnv* env, jobject /*thiz*/) {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeStart(
     JNIEnv* env, jobject /*thiz*/, jlong ptr, jstring dataDir, jstring apiId,
-    jstring apiHash, jstring masterKeyHex, jstring deviceModel, jstring systemVersion,
-    jstring sessionPassword, jint cacheMegabytes, jint uploadConcurrency,
-    jobject listener) {
+    jstring apiHash, jstring accountRoot, jstring masterKeyHex, jstring tdlibKeyHexArg,
+    jstring deviceModel, jstring systemVersion, jstring sessionPassword,
+    jint cacheMegabytes, jint uploadConcurrency, jobject listener) {
     EngineHandle* handle = fromHandle(ptr);
     if (handle == nullptr) return JNI_FALSE;
 
     std::lock_guard<std::mutex> lock(handle->mu);
+    std::unique_lock<std::shared_mutex> dataLock(handle->dataMu);
     if (handle->engine != nullptr) {
         // Idempotent on purpose. Two callers legitimately race here at launch
         // (Application.onCreate's warm-up thread and Home's Retry button); the
@@ -284,6 +344,7 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         handle->setError("no data directory was supplied");
         return JNI_FALSE;
     }
+    const std::string scopeArg = jstringToString(env, accountRoot);
 
     bool keyOk = false;
     nyxo::security::MasterKey key =
@@ -292,14 +353,22 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         handle->setError("the master key is missing or malformed");
         return JNI_FALSE;
     }
+    // The TDLib database has its own stable key so adopting a vault's account
+    // master key never locks the signed-in Telegram session out of its DB.
+    std::string tdlibKey = jstringToString(env, tdlibKeyHexArg);
+    if (tdlibKey.empty()) tdlibKey = key.toHex();
 
     try {
         std::error_code ec;
         const std::filesystem::path rootPath(root);
-        std::filesystem::create_directories(rootPath / "meta", ec);
-        std::filesystem::create_directories(rootPath / "staging", ec);
-        std::filesystem::create_directories(rootPath / "tdlib", ec);
+        const std::filesystem::path scopePath =
+            scopeArg.empty() ? rootPath : std::filesystem::path(scopeArg);
+        std::filesystem::create_directories(scopePath / "meta", ec);
+        std::filesystem::create_directories(scopePath / "staging", ec);
+        std::filesystem::create_directories(rootPath / "tdlib" / "db", ec);
+        std::filesystem::create_directories(rootPath / "tdlib" / "files", ec);
         if (ec) {
+            key.wipe();
             handle->setError("could not create the data directories: " + ec.message());
             return JNI_FALSE;
         }
@@ -307,7 +376,8 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         // --- metadata store ---------------------------------------------
         auto store = std::make_unique<nyxo::metadata::MetadataStore>();
         std::string error;
-        if (!store->open((rootPath / "meta" / "nyxo.db").string(), &error)) {
+        if (!store->open((scopePath / "meta" / "nyxo.db").string(), &error)) {
+            key.wipe();
             handle->setError("the metadata database could not be opened: " + error);
             return JNI_FALSE;
         }
@@ -320,17 +390,17 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         config.databaseDirectory = (rootPath / "tdlib" / "db").string();
         config.filesDirectory = (rootPath / "tdlib" / "files").string();
         // Same derivation the desktop keystore uses, so the TDLib database is
-        // protected by the master key on both platforms. `sessionPassword` is
-        // an optional extra passphrase mixed in; the master key is always part
-        // of the material.
+        // protected by the stable per-install TDLib key on both platforms.
+        // `sessionPassword` is an optional extra passphrase mixed in.
         const std::string extra = jstringToString(env, sessionPassword);
         config.databaseEncryptionKey = nyxo::security::sha256Hex(
-            "NYXO-TDLIB-DB-V1|" + key.toHex() + (extra.empty() ? std::string() : "|" + extra));
+            "NYXO-TDLIB-DB-V1|" + tdlibKey + (extra.empty() ? std::string() : "|" + extra));
         config.applicationVersion = std::string(nyxo::versionString());
         config.deviceModel = jstringToString(env, deviceModel);
         config.systemVersion = jstringToString(env, systemVersion);
         config.logVerbosity = 1;
         if (!backend->start(config, &error)) {
+            key.wipe();
             handle->setError("Telegram could not be started: " + error);
             return JNI_FALSE;
         }
@@ -338,7 +408,7 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         // --- storage engine ---------------------------------------------
         auto engine = std::make_unique<nyxo::storage::StorageEngine>(*store, *backend);
         nyxo::storage::EngineConfig engineConfig;
-        engineConfig.stagingDir = rootPath / "staging";
+        engineConfig.stagingDir = scopePath / "staging";
         engineConfig.key = key;
         engineConfig.autoRecover = true;
         // SettingsScreen's two controls are wired here rather than being
@@ -356,42 +426,46 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         }
         if (!engine->start(engineConfig, &error)) {
             backend->stop();
+            key.wipe();
             handle->setError("the storage engine could not be started: " + error);
             return JNI_FALSE;
         }
 
         // Progress notifications go to the Kotlin listener when supplied.
+        // Replace any listener from an earlier start() on this handle.
+        if (handle->listener != nullptr) {
+            env->DeleteGlobalRef(handle->listener);
+            handle->listener = nullptr;
+            handle->onProgress = nullptr;
+        }
         if (listener != nullptr) {
             handle->listener = env->NewGlobalRef(listener);
             jclass cls = env->GetObjectClass(listener);
             handle->onProgress = env->GetMethodID(cls, "onProgress", "(JJJ)V");
             env->DeleteLocalRef(cls);
-            if (handle->onProgress != nullptr) {
-                engine->setProgressCallback([handle](const nyxo::telegram::TransferProgress& p) {
-                    if (handle->listener == nullptr || handle->onProgress == nullptr) return;
-                    bool attached = false;
-                    ScopedEnv scoped(handle->vm, &attached);
-                    if (scoped.get() == nullptr) return;
-                    scoped.get()->CallVoidMethod(handle->listener, handle->onProgress,
-                                                 static_cast<jlong>(p.transferred),
-                                                 static_cast<jlong>(p.total),
-                                                 static_cast<jlong>(0));
-                    if (scoped.get()->ExceptionCheck()) scoped.get()->ExceptionClear();
-                });
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                handle->onProgress = nullptr;
             }
         }
+        installProgressListener(handle, *engine);
 
         handle->store = std::move(store);
         handle->backend = std::move(backend);
         handle->engine = std::move(engine);
         handle->dataDir = root;
-        handle->stagingDir = (rootPath / "staging").string();
+        handle->accountRoot = scopePath.string();
+        handle->stagingDir = (scopePath / "staging").string();
         handle->key = key;
+        handle->ramCacheBytes = engineConfig.ramCacheBytes;
+        handle->uploadConcurrency = engineConfig.uploadConcurrency;
         handle->setError(std::string());
+        key.wipe();
 
-        LOGI("core started in %s", root.c_str());
+        LOGI("core started in %s", scopePath.string().c_str());
         return JNI_TRUE;
     } catch (const std::exception& e) {
+        key.wipe();
         handle->setError(std::string("start failed: ") + e.what());
         LOGE("%s", handle->getError().c_str());
         if (handle->engine) handle->engine->stop();
@@ -401,6 +475,7 @@ Java_com_nyxo_storage_NyxoCore_nativeStart(
         handle->store.reset();
         return JNI_FALSE;
     } catch (...) {
+        key.wipe();
         handle->setError("start failed with an unknown error");
         LOGE("%s", handle->getError().c_str());
         return JNI_FALSE;
@@ -412,11 +487,108 @@ Java_com_nyxo_storage_NyxoCore_nativeStop(JNIEnv* /*env*/, jobject /*thiz*/, jlo
     EngineHandle* handle = fromHandle(ptr);
     if (handle == nullptr) return;
     std::lock_guard<std::mutex> lock(handle->mu);
+    std::unique_lock<std::shared_mutex> dataLock(handle->dataMu);
     if (handle->engine) handle->engine->stop();
     handle->engine.reset();
     if (handle->backend) handle->backend->stop();
     handle->backend.reset();
     handle->store.reset();
+    handle->key.wipe();
+    handle->accountRoot.clear();
+    handle->stagingDir.clear();
+}
+
+// Switches the open metadata store and engine to another Telegram account's
+// local scope while keeping the running TDLib session (and its stable DB key)
+// alive. Used when a sign-in resolves to an account other than the one whose
+// scope was opened offline at start().
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nyxo_storage_NyxoCore_nativeSetScope(JNIEnv* env, jobject /*thiz*/, jlong ptr,
+                                              jstring accountRoot, jstring masterKeyHex) {
+    EngineHandle* handle = fromHandle(ptr);
+    if (handle == nullptr) return JNI_FALSE;
+
+    std::lock_guard<std::mutex> lock(handle->mu);
+    std::unique_lock<std::shared_mutex> dataLock(handle->dataMu);
+    if (handle->backend == nullptr) {
+        handle->setError("Telegram is not running");
+        return JNI_FALSE;
+    }
+    const std::string root = jstringToString(env, accountRoot);
+    if (root.empty()) {
+        handle->setError("no account data directory was supplied");
+        return JNI_FALSE;
+    }
+    bool keyOk = false;
+    nyxo::security::MasterKey newKey =
+        nyxo::security::MasterKey::fromHex(jstringToString(env, masterKeyHex), &keyOk);
+    if (!keyOk || newKey.isZero()) {
+        handle->setError("the account master key is missing or malformed");
+        return JNI_FALSE;
+    }
+
+    try {
+        std::error_code ec;
+        const std::filesystem::path scopePath(root);
+        std::filesystem::create_directories(scopePath / "meta", ec);
+        std::filesystem::create_directories(scopePath / "staging", ec);
+        if (ec) {
+            newKey.wipe();
+            handle->setError("could not create the account data directories: " + ec.message());
+            return JNI_FALSE;
+        }
+        if (handle->store != nullptr && handle->engine != nullptr &&
+            handle->accountRoot == scopePath.string()) {
+            // Already serving this scope: nothing to reopen.
+            newKey.wipe();
+            handle->setError(std::string());
+            return JNI_TRUE;
+        }
+
+        if (handle->engine) {
+            handle->engine->stop();
+            handle->engine.reset();
+        }
+        handle->store.reset();
+        handle->key.wipe();
+
+        auto store = std::make_unique<nyxo::metadata::MetadataStore>();
+        std::string error;
+        if (!store->open((scopePath / "meta" / "nyxo.db").string(), &error)) {
+            newKey.wipe();
+            handle->setError("the metadata database could not be opened: " + error);
+            return JNI_FALSE;
+        }
+        auto engine = std::make_unique<nyxo::storage::StorageEngine>(*store, *handle->backend);
+        nyxo::storage::EngineConfig cfg =
+            makeEngineConfig(*handle, scopePath / "staging", newKey);
+        if (!engine->start(cfg, &error)) {
+            newKey.wipe();
+            handle->setError("the storage engine could not be started for this account: " + error);
+            return JNI_FALSE;
+        }
+        installProgressListener(handle, *engine);
+
+        handle->store = std::move(store);
+        handle->engine = std::move(engine);
+        handle->key = newKey;
+        newKey.wipe();
+        handle->accountRoot = scopePath.string();
+        handle->stagingDir = (scopePath / "staging").string();
+        handle->setError(std::string());
+
+        LOGI("core switched to account scope %s", scopePath.string().c_str());
+        return JNI_TRUE;
+    } catch (const std::exception& e) {
+        newKey.wipe();
+        handle->setError(std::string("scope switch failed: ") + e.what());
+        LOGE("%s", handle->getError().c_str());
+        return JNI_FALSE;
+    } catch (...) {
+        newKey.wipe();
+        handle->setError("scope switch failed with an unknown error");
+        return JNI_FALSE;
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -432,7 +604,9 @@ Java_com_nyxo_storage_NyxoCore_nativeLastError(JNIEnv* env, jobject /*thiz*/, jl
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeAuthState(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return env->NewStringUTF("uninitialized");
+    if (handle == nullptr) return env->NewStringUTF("uninitialized");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu, std::try_to_lock);
+    if (!lock.owns_lock() || handle->backend == nullptr) return env->NewStringUTF("uninitialized");
     const std::string state(nyxo::telegram::toString(handle->backend->authState()));
     return env->NewStringUTF(state.c_str());
 }
@@ -440,7 +614,9 @@ Java_com_nyxo_storage_NyxoCore_nativeAuthState(JNIEnv* env, jobject /*thiz*/, jl
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeConnectionState(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return env->NewStringUTF("disconnected");
+    if (handle == nullptr) return env->NewStringUTF("disconnected");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu, std::try_to_lock);
+    if (!lock.owns_lock() || handle->backend == nullptr) return env->NewStringUTF("disconnected");
     const nyxo::telegram::BackendStatus status = handle->backend->status();
     std::string text(nyxo::telegram::toString(status.connection));
     if (!status.message.empty()) {
@@ -453,7 +629,9 @@ Java_com_nyxo_storage_NyxoCore_nativeConnectionState(JNIEnv* env, jobject /*thiz
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeAccount(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return env->NewStringUTF("");
+    if (handle == nullptr) return env->NewStringUTF("");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu, std::try_to_lock);
+    if (!lock.owns_lock() || handle->backend == nullptr) return env->NewStringUTF("");
     const nyxo::telegram::AccountInfo account = handle->backend->account();
     std::string text = account.displayName;
     if (!account.username.empty()) {
@@ -463,11 +641,22 @@ Java_com_nyxo_storage_NyxoCore_nativeAccount(JNIEnv* env, jobject /*thiz*/, jlon
     return env->NewStringUTF(text.c_str());
 }
 
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_nyxo_storage_NyxoCore_nativeAccountId(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
+    EngineHandle* handle = fromHandle(ptr);
+    if (handle == nullptr) return 0;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu, std::try_to_lock);
+    if (!lock.owns_lock() || handle->backend == nullptr) return 0;
+    return static_cast<jlong>(handle->backend->account().userId);
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSubmitPhoneNumber(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                        jstring phone) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->submitPhoneNumber(jstringToString(env, phone)) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -475,7 +664,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSubmitCode(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                 jstring code) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->submitCode(jstringToString(env, code)) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -483,7 +674,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSubmitPassword(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                     jstring password) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->submitPassword(jstringToString(env, password)) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -491,7 +684,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeRegisterUser(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                   jstring firstName, jstring lastName) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->registerUser(jstringToString(env, firstName),
                                          jstringToString(env, lastName))
                ? JNI_TRUE
@@ -502,7 +697,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSubmitEmail(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                  jstring email) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->submitEmail(jstringToString(env, email)) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -510,27 +707,35 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSubmitEmailCode(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                      jstring code) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->submitEmailCode(jstringToString(env, code)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeResendCode(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend == nullptr) return JNI_FALSE;
     return handle->backend->resendCode() ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeRequestQrLogin(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle != nullptr && handle->backend != nullptr) handle->backend->requestQrLogin();
+    if (handle == nullptr) return;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->backend != nullptr) handle->backend->requestQrLogin();
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeQrLink(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return env->NewStringUTF("");
+    if (handle == nullptr) return env->NewStringUTF("");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu, std::try_to_lock);
+    if (!lock.owns_lock() || handle->backend == nullptr) return env->NewStringUTF("");
     return env->NewStringUTF(handle->backend->qrLink().c_str());
 }
 
@@ -541,15 +746,244 @@ Java_com_nyxo_storage_NyxoCore_nativeLogOut(JNIEnv* /*env*/, jobject /*thiz*/, j
     // any stop(). If the core is already stopped there is nothing left to sign
     // out of, and the next start() sees an unauthorized account.
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->backend == nullptr) return;
+    if (handle == nullptr) return;
+    {
+        // Stop local uploads before revoking the session so no queued segment
+        // keeps working against an account that is being signed out. The
+        // exclusive data lock waits for any in-flight provider operation to
+        // finish before the engine pointer is cleared.
+        std::lock_guard<std::mutex> lock(handle->mu);
+        std::unique_lock<std::shared_mutex> dataLock(handle->dataMu);
+        if (handle->engine) {
+            handle->engine->stop();
+            handle->engine.reset();
+        }
+    }
+    std::shared_lock<std::shared_mutex> dataLock(handle->dataMu);
+    if (handle->backend == nullptr) return;
     handle->backend->logOut();
     // Give TDLib a moment to send logOut and flush its database, otherwise the
     // caller can restart immediately and race the revocation, coming back with
-    // the old session still authorized.
-    for (int i = 0; i < 100 && handle->backend->authState() != nyxo::telegram::AuthState::Uninitialized;
-         ++i) {
+    // the old session still authorized. TDLib reports authorizationStateClosed
+    // (not Uninitialized, which this loop used to wait for) once the session is
+    // torn down, so stop on Closed or as soon as the state leaves the closing
+    // states; the old condition always burned the full five seconds.
+    for (int i = 0; i < 100; ++i) {
+        const auto state = handle->backend->authState();
+        if (state == nyxo::telegram::AuthState::Closed ||
+            state == nyxo::telegram::AuthState::Uninitialized ||
+            state == nyxo::telegram::AuthState::WaitPhoneNumber ||
+            state == nyxo::telegram::AuthState::Error) {
+            break;
+        }
         nyxo::platform::sleepMilliseconds(50);
     }
+}
+
+// ===========================================================================
+// Encrypted index vault (cross-device restore, Telegram Saved Messages)
+// ===========================================================================
+
+// "accountId|authReady(0/1)|metadataVersion". Uses try_lock so the main-thread
+// ticker never blocks behind a long vault upload/download; while another
+// operation holds the lifecycle mutex the caller simply sees "not ready" and
+// tries again on the next tick.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nyxo_storage_NyxoCore_nativeVaultStatus(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
+    EngineHandle* handle = fromHandle(ptr);
+    if (handle == nullptr) return env->NewStringUTF("0|0|0");
+    std::unique_lock<std::mutex> lock(handle->mu, std::try_to_lock);
+    if (!lock.owns_lock()) return env->NewStringUTF("0|0|0");
+
+    long long userId = 0;
+    bool authReady = false;
+    if (handle->backend != nullptr &&
+        handle->backend->authState() == nyxo::telegram::AuthState::Ready) {
+        authReady = true;
+        userId = handle->backend->account().userId;
+    }
+    std::uint64_t version = 0;
+    if (handle->store != nullptr) version = handle->store->mutationVersion();
+    std::string out = std::to_string(userId);
+    out += "|";
+    out += authReady ? '1' : '0';
+    out += "|";
+    out += std::to_string(version);
+    return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nyxo_storage_NyxoCore_nativeVaultBackup(JNIEnv* env, jobject /*thiz*/, jlong ptr,
+                                                 jstring passphrase) {
+    EngineHandle* handle = fromHandle(ptr);
+    auto fail = [env](const std::string& message) {
+        return env->NewStringUTF(("ERROR||" + message).c_str());
+    };
+    if (handle == nullptr) return fail("The core is not running.");
+
+    std::lock_guard<std::mutex> lock(handle->mu);
+    if (handle->backend == nullptr || handle->store == nullptr || handle->engine == nullptr) {
+        return fail("The storage engine is not running.");
+    }
+    if (handle->backend->authState() != nyxo::telegram::AuthState::Ready) {
+        return fail("Sign in to Telegram before backing up the vault.");
+    }
+    const auto acct = handle->backend->account();
+    if (acct.userId <= 0) return fail("Telegram did not report the signed-in account id yet.");
+
+    std::string pass = jstringToString(env, passphrase);
+    if (pass.size() < 8) {
+        wipeString(pass);
+        return fail("Use a vault passphrase with at least 8 characters.");
+    }
+    const auto result = nyxo::vault::backupToTelegram(
+        *handle->backend, *handle->store, handle->key,
+        static_cast<std::uint64_t>(acct.userId), pass,
+        std::filesystem::path(handle->dataDir) / "vault-tmp");
+    wipeString(pass);
+    if (!result.ok) {
+        return fail(result.error.empty() ? "Telegram rejected the vault backup." : result.error);
+    }
+    std::string message = "Encrypted vault backup saved to Telegram (" +
+                          std::to_string(result.nodes) + " item(s), " +
+                          std::to_string(result.deletedOld) + " older snapshot(s) removed).";
+    if (!result.warnings.empty()) {
+        message += " " + std::to_string(result.warnings.size()) + " warning(s): " +
+                   result.warnings.front();
+    }
+    return env->NewStringUTF(("OK||" + message).c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_nyxo_storage_NyxoCore_nativeVaultRestore(JNIEnv* env, jobject /*thiz*/, jlong ptr,
+                                                  jstring passphrase, jobject keySink) {
+    EngineHandle* handle = fromHandle(ptr);
+    auto fail = [env](const std::string& message) {
+        return env->NewStringUTF(("ERROR||" + message).c_str());
+    };
+    if (handle == nullptr) return fail("The core is not running.");
+
+    std::lock_guard<std::mutex> lock(handle->mu);
+    if (handle->backend == nullptr || handle->store == nullptr || handle->engine == nullptr) {
+        return fail("The storage engine is not running.");
+    }
+    if (handle->backend->authState() != nyxo::telegram::AuthState::Ready) {
+        return fail("Sign in to Telegram before restoring the vault.");
+    }
+    const auto acct = handle->backend->account();
+    if (acct.userId <= 0) return fail("Telegram did not report the signed-in account id yet.");
+    const std::uint64_t userId = static_cast<std::uint64_t>(acct.userId);
+
+    std::string pass = jstringToString(env, passphrase);
+    if (pass.empty()) return fail("Enter the vault passphrase you used when backing up, then try again.");
+    auto opened = nyxo::vault::openLatestVault(*handle->backend, userId, pass);
+    wipeString(pass);
+    if (!opened.found) {
+        opened.key.wipe();
+        return fail(opened.error.empty()
+                        ? "No vault backup was found in Saved Messages for this account."
+                        : opened.error);
+    }
+    if (!opened.ok) {
+        opened.key.wipe();
+        return fail(opened.error.empty() ? "The vault backup could not be opened." : opened.error);
+    }
+
+    const bool keyDiffers = opened.key.bytes != handle->key.bytes;
+    const std::size_t localNodes = handle->store->allNodes().size();
+    if (keyDiffers && localNodes > 1) {
+        opened.key.wipe();
+        wipeString(opened.snapshotJson);
+        return fail(
+            "This device already has local files for this account encrypted with a different "
+            "key. Restore on a fresh install instead, or keep this device's copy.");
+    }
+
+    std::string adoptedHex;
+    if (keyDiffers) {
+        adoptedHex = opened.key.toHex();
+        // Persist the recovered key through Android Keystore (Kotlin sink)
+        // before the native side adopts it, so the two can never diverge.
+        bool persisted = false;
+        if (keySink != nullptr) {
+            jclass cls = env->GetObjectClass(keySink);
+            jmethodID method =
+                cls != nullptr ? env->GetMethodID(cls, "persistMasterKey", "(Ljava/lang/String;)Z")
+                               : nullptr;
+            if (method != nullptr) {
+                jstring hex = env->NewStringUTF(adoptedHex.c_str());
+                jboolean ok = env->CallBooleanMethod(keySink, method, hex);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    ok = JNI_FALSE;
+                }
+                if (hex != nullptr) env->DeleteLocalRef(hex);
+                persisted = ok == JNI_TRUE;
+            }
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (cls != nullptr) env->DeleteLocalRef(cls);
+        }
+        if (!persisted) {
+            opened.key.wipe();
+            wipeString(opened.snapshotJson);
+            wipeString(adoptedHex);
+            return fail("Could not save the restored master key in the Android Keystore.");
+        }
+    }
+
+    // From here the engine/key may be replaced and the store written. Taking
+    // the data gate exclusively waits for in-flight provider reads/writes and
+    // holds off new ones until the swap and the restore transaction finish.
+    // The lifecycle mutex (held for the whole function) already keeps
+    // start/stop, scope switches and other vault calls out.
+    std::unique_lock<std::shared_mutex> dataLock(handle->dataMu);
+    if (keyDiffers) {
+        if (handle->engine) {
+            handle->engine->stop();
+            handle->engine.reset();
+        }
+        handle->key.wipe();
+        handle->key = opened.key;
+        auto engine = std::make_unique<nyxo::storage::StorageEngine>(*handle->store, *handle->backend);
+        nyxo::storage::EngineConfig cfg =
+            makeEngineConfig(*handle, std::filesystem::path(handle->stagingDir), handle->key);
+        std::string engError;
+        if (!engine->start(cfg, &engError)) {
+            // The recovered key is already saved in Android Keystore and stays
+            // on the handle so the next start() opens the store with it. Tell
+            // the user to restart rather than suggesting the restore failed
+            // cleanly while the key has in fact changed.
+            opened.key.wipe();
+            wipeString(opened.snapshotJson);
+            wipeString(adoptedHex);
+            return fail("The restored key was saved, but the storage engine could not restart: " +
+                        engError + " Restart NYXO to continue.");
+        }
+        installProgressListener(handle, *engine);
+        handle->engine = std::move(engine);
+    }
+    opened.key.wipe();
+
+    std::size_t restored = 0;
+    bool hadLocalNodes = false;
+    std::vector<std::string> warnings;
+    std::string restoreError;
+    const bool ok =
+        nyxo::vault::restoreSnapshotJson(*handle->store, opened.snapshotJson, userId, &restored,
+                                         &hadLocalNodes, &warnings, &restoreError);
+    wipeString(opened.snapshotJson);
+    if (!ok) {
+        wipeString(adoptedHex);
+        return fail(restoreError.empty() ? "The vault snapshot could not be restored." : restoreError);
+    }
+    std::string message = "Restored " + std::to_string(restored) +
+                          " item(s) from the encrypted Telegram backup.";
+    if (!warnings.empty()) {
+        message += " " + std::to_string(warnings.size()) + " warning(s): " + warnings.front();
+    }
+    std::string out = "OK|" + adoptedHex + "|" + message;
+    wipeString(adoptedHex);
+    return env->NewStringUTF(out.c_str());
 }
 
 // ===========================================================================
@@ -564,7 +998,9 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeCreateFile(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                 jlong parentId, jstring name) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return -1;
+    if (handle == nullptr) return -1;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return -1;
     std::string error;
     const std::int64_t id =
         handle->engine->createFile(parentId, jstringToString(env, name), &error);
@@ -578,7 +1014,9 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeCreateDirectory(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                      jlong parentId, jstring name) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return -1;
+    if (handle == nullptr) return -1;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return -1;
     std::string error;
     const std::int64_t id =
         handle->engine->createDirectory(parentId, jstringToString(env, name), &error);
@@ -592,11 +1030,15 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeRemove(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                             jlong nodeId, jboolean recursive) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return JNI_FALSE;
+    // The shared engine's remove() deletes a file or a whole directory subtree
+    // (and rejects the root), so deleting a folder from a file manager removes
+    // its children in one transaction instead of leaving them orphaned.
+    (void)recursive;
     std::vector<std::string> warnings;
     std::string error;
-    // The shared engine's remove() handles a file; a directory is emptied by
-    // the caller walking its children, which keeps the engine's contract.
     const bool ok = handle->engine->remove(nodeId, &warnings, &error);
     if (!ok) {
         handle->setError(error);
@@ -605,8 +1047,30 @@ Java_com_nyxo_storage_NyxoCore_nativeRemove(JNIEnv* env, jobject /*thiz*/, jlong
         for (const auto& warning : warnings) joined += warning + " ";
         handle->setError(joined);
     }
-    (void)recursive;
     return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+// True when `nodeId` lies anywhere below `parentId` in the metadata tree.
+// DocumentsProvider.isChildDocument used to call stat() once per ancestor from
+// Kotlin; one JNI call does the same walk without crossing the boundary at
+// every step.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_nyxo_storage_NyxoCore_nativeIsChild(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr,
+                                             jlong parentId, jlong nodeId) {
+    EngineHandle* handle = fromHandle(ptr);
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->store == nullptr) return JNI_FALSE;
+    if (parentId == nodeId) return JNI_FALSE;
+    std::int64_t current = nodeId;
+    for (int guard = 0; current != 0 && current != nyxo::metadata::kRootId && guard < 4096; ++guard) {
+        const auto node = handle->store->node(current);
+        if (!node) return JNI_FALSE;
+        if (node->parentId == parentId) return JNI_TRUE;
+        if (node->parentId == current) return JNI_FALSE;
+        current = node->parentId;
+    }
+    return parentId == nyxo::metadata::kRootId ? JNI_TRUE : JNI_FALSE;
 }
 
 // Writes a chunk of bytes into a node. Returns the number of bytes accepted or
@@ -616,17 +1080,21 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeWrite(JNIEnv* env, jobject /*thiz*/, jlong ptr, jlong nodeId,
                                            jlong offset, jbyteArray data, jint length) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr || data == nullptr) return -1;
+    if (handle == nullptr || data == nullptr) return -1;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return -1;
     if (length < 0 || length > env->GetArrayLength(data)) return -1;
 
     std::string error;
     if (length == 0) return 0;
 
-    jbyte* bytes = env->GetByteArrayElements(data, nullptr);
-    if (bytes == nullptr) return -1;
-    std::vector<std::byte> buffer(static_cast<std::size_t>(length));
-    std::memcpy(buffer.data(), bytes, static_cast<std::size_t>(length));
-    env->ReleaseByteArrayElements(data, bytes, JNI_ABORT);
+    // Reuse the calling thread's scratch buffer instead of allocating a fresh
+    // multi-megabyte vector (and a second copy through GetByteArrayElements) on
+    // every streaming write. Thread-local storage is released when the provider
+    // worker thread exits.
+    static thread_local std::vector<std::byte> buffer;
+    buffer.resize(static_cast<std::size_t>(length));
+    env->GetByteArrayRegion(data, 0, length, reinterpret_cast<jbyte*>(buffer.data()));
 
     const bool ok = handle->engine->write(nodeId, static_cast<std::uint64_t>(offset),
                                           std::span<const std::byte>(buffer), &error);
@@ -642,11 +1110,14 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeRead(JNIEnv* env, jobject /*thiz*/, jlong ptr, jlong nodeId,
                                           jlong offset, jbyteArray out, jint length) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr || out == nullptr) return -1;
+    if (handle == nullptr || out == nullptr) return -1;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return -1;
     if (length < 0 || length > env->GetArrayLength(out)) return -1;
     if (length == 0) return 0;
 
-    std::vector<std::byte> buffer(static_cast<std::size_t>(length));
+    static thread_local std::vector<std::byte> buffer;
+    buffer.resize(static_cast<std::size_t>(length));
     const nyxo::storage::ReadResult result = handle->engine->read(
         nodeId, static_cast<std::uint64_t>(offset), std::span<std::byte>(buffer));
     if (!result.ok) {
@@ -666,7 +1137,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSeal(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr,
                                           jlong nodeId) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return JNI_FALSE;
     std::string error;
     const bool ok = handle->engine->seal(nodeId, &error);
     if (!ok) {
@@ -679,7 +1152,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeSetEndOfFile(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr,
                                                   jlong nodeId, jlong size) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return JNI_FALSE;
     std::string error;
     const bool ok = handle->engine->setEndOfFile(nodeId, static_cast<std::uint64_t>(size), &error);
     if (!ok) {
@@ -696,7 +1171,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeTruncateForOverwrite(JNIEnv* /*env*/, jobject /*thiz*/,
                                                           jlong ptr, jlong nodeId, jlong size) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return JNI_FALSE;
     std::string error;
     const bool ok =
         handle->engine->truncateForOverwrite(nodeId, static_cast<std::uint64_t>(size), &error);
@@ -710,7 +1187,9 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeWaitForSync(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr,
                                                  jlong nodeId, jlong timeoutMs) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return JNI_FALSE;
+    if (handle == nullptr) return JNI_FALSE;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return JNI_FALSE;
     return handle->engine->waitForSync(nodeId, std::chrono::milliseconds(timeoutMs)) ? JNI_TRUE
                                                                                     : JNI_FALSE;
 }
@@ -718,7 +1197,9 @@ Java_com_nyxo_storage_NyxoCore_nativeWaitForSync(JNIEnv* /*env*/, jobject /*thiz
 extern "C" JNIEXPORT jint JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeRecover(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return -1;
+    if (handle == nullptr) return -1;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return -1;
     std::string error;
     const std::size_t count = handle->engine->recover(&error);
     if (!error.empty()) {
@@ -730,7 +1211,9 @@ Java_com_nyxo_storage_NyxoCore_nativeRecover(JNIEnv* /*env*/, jobject /*thiz*/, 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeRetryFailed(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return -1;
+    if (handle == nullptr) return -1;
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->engine == nullptr) return -1;
     std::string error;
     const std::size_t count = handle->engine->retryFailed(&error);
     if (!error.empty()) {
@@ -745,7 +1228,11 @@ Java_com_nyxo_storage_NyxoCore_nativeRetryFailed(JNIEnv* /*env*/, jobject /*thiz
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeStats(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->engine == nullptr) return env->NewStringUTF("0|0|0|0|0|0|0|");
+    if (handle == nullptr) return env->NewStringUTF("0|0|0|0|0|0|0|");
+    // Runs on the UI ticker, so never wait behind a scope swap or restore;
+    // the next tick reports the real values.
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu, std::try_to_lock);
+    if (!lock.owns_lock() || handle->engine == nullptr) return env->NewStringUTF("0|0|0|0|0|0|0|");
     const nyxo::storage::EngineStats stats = handle->engine->stats();
     std::string text = std::to_string(stats.pendingBytes);
     text += "|" + std::to_string(stats.syncedBytes);
@@ -763,13 +1250,18 @@ Java_com_nyxo_storage_NyxoCore_nativeStats(JNIEnv* env, jobject /*thiz*/, jlong 
 //
 // The metadata store exposes nodes through list(). To keep the JNI surface
 // small, an entry is encoded as one line:
-//   id \t parentId \t isDirectory \t state \t size \t name
+//   id \t parentId \t isDirectory \t state \t size \t modifiedAt \t name
+// modifiedAt (unix milliseconds) lets the document provider report a stable
+// COLUMN_LAST_MODIFIED; using the wall clock there made every query look like
+// the file had just changed.
 // ===========================================================================
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeListDirectory(JNIEnv* env, jobject /*thiz*/, jlong ptr,
                                                    jlong parentId) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->store == nullptr) return env->NewStringUTF("");
+    if (handle == nullptr) return env->NewStringUTF("");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->store == nullptr) return env->NewStringUTF("");
 
     std::string out;
     const auto children = handle->store->children(parentId);
@@ -784,6 +1276,8 @@ Java_com_nyxo_storage_NyxoCore_nativeListDirectory(JNIEnv* env, jobject /*thiz*/
         out += '\t';
         out += std::to_string(node.size);
         out += '\t';
+        out += std::to_string(node.modifiedAt > 0 ? node.modifiedAt : node.createdAt);
+        out += '\t';
         out += node.name;
         out += '\n';
     }
@@ -793,8 +1287,9 @@ Java_com_nyxo_storage_NyxoCore_nativeListDirectory(JNIEnv* env, jobject /*thiz*/
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeStat(JNIEnv* env, jobject /*thiz*/, jlong ptr, jlong nodeId) {
     EngineHandle* handle = fromHandle(ptr);
-    if (handle == nullptr || handle->store == nullptr) return env->NewStringUTF("");
-    std::string error;
+    if (handle == nullptr) return env->NewStringUTF("");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
+    if (handle->store == nullptr) return env->NewStringUTF("");
     const auto node = handle->store->node(nodeId);
     if (!node.has_value()) return env->NewStringUTF("");
     std::string text = std::to_string(node->id);
@@ -802,6 +1297,7 @@ Java_com_nyxo_storage_NyxoCore_nativeStat(JNIEnv* env, jobject /*thiz*/, jlong p
     text += "|" + std::to_string(node->type == nyxo::metadata::NodeType::Directory ? 1 : 0);
     text += "|" + std::string(nyxo::metadata::toString(node->sync));
     text += "|" + std::to_string(node->size);
+    text += "|" + std::to_string(node->modifiedAt > 0 ? node->modifiedAt : node->createdAt);
     text += "|" + node->name;
     return env->NewStringUTF(text.c_str());
 }
@@ -821,6 +1317,7 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_nyxo_storage_NyxoCore_nativeMountReadiness(JNIEnv* env, jobject /*thiz*/, jlong ptr) {
     EngineHandle* handle = fromHandle(ptr);
     if (handle == nullptr) return env->NewStringUTF("error|The native core is missing.");
+    std::shared_lock<std::shared_mutex> lock(handle->dataMu);
 
     if (handle->engine == nullptr) {
         return env->NewStringUTF(

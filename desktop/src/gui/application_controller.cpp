@@ -20,6 +20,7 @@
 
 #include "application_controller.h"
 
+#include "nyxo/app/account_scope.h"
 #include "nyxo/app/settings.h"
 #include "nyxo/env.h"
 #include "nyxo/filesystem/winfsp_fs.h"
@@ -30,6 +31,7 @@
 #include "nyxo/telegram/auth.h"
 #include "nyxo/telegram/backend.h"
 #include "nyxo/telegram/tdlib_client.h"
+#include "nyxo/vault/vault.h"
 #include "nyxo/version.h"
 
 namespace nyxo {
@@ -43,22 +45,13 @@ namespace {
 
 constexpr std::uint64_t kMiB = 1024ull * 1024ull;
 
-struct Paths {
-    std::filesystem::path root;
-    std::filesystem::path keyFile;
-    std::filesystem::path dbFile;
-    std::filesystem::path stagingDir;
-    std::filesystem::path settingsFile;
-};
+bool sameKey(const MasterKey& a, const MasterKey& b) {
+    return a.bytes == b.bytes;
+}
 
-Paths makePaths() {
-    Paths p;
-    p.root = std::filesystem::path(TdlibClient::defaultDataRoot());
-    p.keyFile = p.root / "keys" / "master.key";
-    p.dbFile = p.root / "meta" / "nyxo.db";
-    p.stagingDir = p.root / "staging";
-    p.settingsFile = p.root / "settings.ini";
-    return p;
+void wipeString(std::string& text) {
+    if (!text.empty()) SecureZeroMemory(text.data(), text.size());
+    text.clear();
 }
 
 // WinFsp presence: the driver is installed under the WinFsp registry key.
@@ -83,9 +76,13 @@ bool winfspInstalled() {
 // Impl
 // ---------------------------------------------------------------------------
 struct ApplicationController::Impl {
-    Paths paths;
+    // Locations of the account scope currently open. The root always points at
+    // the device data root (which holds settings, tdlib/ and account markers).
+    app::AccountPaths paths;
     MasterKey key;
     bool keyLoaded = false;
+    MasterKey tdlibKey;
+    bool tdlibKeyLoaded = false;
 
     MetadataStore store;
     bool storeOpen = false;
@@ -109,9 +106,26 @@ struct ApplicationController::Impl {
     std::atomic<bool> driveMounted{false};
     std::string driveLetter = "N:";
     std::unique_ptr<filesystem::WinFspFileSystem> volume;
+    bool winfspPresent = false;
 
     // Persisted preferences, loaded at startup.
     app::UserSettings settings;
+
+    // Aggregates cached against MetadataStore::mutationVersion so a 1 s UI tick
+    // does not run the same SQLite queries again when nothing changed.
+    mutable std::uint64_t cachedMetaVersion = UINT64_MAX;
+    mutable std::uint64_t cachedMetaSynced = 0;
+    mutable std::uint64_t cachedMetaPending = 0;
+    mutable std::uint64_t cachedTransfersVersion = UINT64_MAX;
+    mutable std::vector<TransferRow> cachedTransfers;
+    mutable std::uint64_t cachedActivityVersion = UINT64_MAX;
+    mutable std::vector<ActivityRow> cachedActivity;
+
+    // Vault passphrase: memory only, wiped when replaced/cleared/shutdown.
+    std::string vaultPassphrase;
+    std::string vaultMessage;
+    bool vaultLastOk = false;
+    std::uint64_t vaultBackedUpVersion = 0;
 
     std::mutex eventMu;
     std::function<void()> eventCallback;
@@ -125,7 +139,16 @@ struct ApplicationController::Impl {
         if (cb) cb();
     }
 
+    bool loadTdlibKey(std::string* error) {
+        if (tdlibKeyLoaded) return true;
+        if (!app::loadOrCreateTdlibKey(paths.root, tdlibKey, error)) return false;
+        tdlibKeyLoaded = true;
+        return true;
+    }
+
     bool openKey(std::string* error) {
+        key.wipe();
+        keyLoaded = false;
         std::error_code ec;
         std::filesystem::create_directories(paths.keyFile.parent_path(), ec);
         bool created = false;
@@ -143,7 +166,22 @@ struct ApplicationController::Impl {
         }
         if (!store.open(paths.dbFile.string(), error)) return false;
         storeOpen = true;
+        cachedMetaVersion = UINT64_MAX;
+        cachedTransfersVersion = UINT64_MAX;
+        cachedActivityVersion = UINT64_MAX;
         return true;
+    }
+
+    void closeStore() {
+        if (storeOpen) {
+            store.close();
+            storeOpen = false;
+        }
+        cachedMetaVersion = UINT64_MAX;
+        cachedTransfersVersion = UINT64_MAX;
+        cachedActivityVersion = UINT64_MAX;
+        cachedTransfers.clear();
+        cachedActivity.clear();
     }
 
     bool startTelegram(std::string* error) {
@@ -157,6 +195,7 @@ struct ApplicationController::Impl {
             }
             return false;
         }
+        if (!loadTdlibKey(error)) return false;
         const auto tdlib = paths.root / "tdlib";
         std::error_code ec;
         std::filesystem::create_directories(tdlib / "db", ec);
@@ -165,7 +204,10 @@ struct ApplicationController::Impl {
         cfg.filesDirectory = (tdlib / "files").string();
         cfg.logFile = (tdlib / "tdlib.log").string();
         cfg.logVerbosity = 1;
-        if (keyLoaded) cfg.databaseEncryptionKey = deriveTdlibDatabaseKey(key);
+        // The TDLib session database has its own stable key, so adopting a
+        // different account master key from a vault restore never locks the
+        // signed-in Telegram session out of its database.
+        cfg.databaseEncryptionKey = deriveTdlibDatabaseKey(tdlibKey);
         if (!client.start(cfg, error)) return false;
         backendStarted = true;
         return true;
@@ -208,20 +250,94 @@ struct ApplicationController::Impl {
         engineStarted = false;
     }
 
+    void unmountIfMounted() {
+        if (volume) {
+            volume->unmount();
+            volume.reset();
+        }
+        driveMounted = false;
+    }
+
+    // Tears down the engine and local account state and opens the target
+    // account scope (a new scoped key is generated on first sign-in of a
+    // secondary account). The caller starts the engine afterwards.
+    bool switchScope(const app::AccountPaths& target, std::string* error) {
+        if (storeOpen && paths.dbFile == target.dbFile) {
+            paths.accountRoot = target.accountRoot;
+            paths.stagingDir = target.stagingDir;
+            paths.keyFile = target.keyFile;
+            paths.accountId = target.accountId;
+            paths.legacy = target.legacy;
+            return true;
+        }
+        unmountIfMounted();
+        stopEngine();
+        closeStore();
+        if (keyLoaded) {
+            key.wipe();
+            keyLoaded = false;
+        }
+        paths = target;
+        vaultBackedUpVersion = 0;
+        if (!openKey(error)) return false;
+        if (!openStore(error)) {
+            key.wipe();
+            keyLoaded = false;
+            return false;
+        }
+        return true;
+    }
+
+    // When Telegram is signed in, makes the open local scope match the account
+    // TdlibClient reports. Safe to call on every tick: it is a no-op when the
+    // scope already matches. Binds the legacy scope to the first account that
+    // signs in on this device.
+    void refreshScope() {
+        if (!backendStarted) return;
+        if (client.authState() != AuthState::Ready) return;
+        const AccountInfo acct = client.account();
+        if (acct.userId <= 0) return;
+        const auto userId = static_cast<std::uint64_t>(acct.userId);
+        std::string ignored;
+        if (app::primaryAccountId(paths.root) == 0) {
+            app::bindPrimaryAccount(paths.root, userId, &ignored);
+        }
+        app::setActiveAccount(paths.root, userId, &ignored);
+        const app::AccountPaths target = app::pathsForAccount(paths.root, userId);
+        if (!(storeOpen && paths.dbFile == target.dbFile)) {
+            std::string switchError;
+            if (!switchScope(target, &switchError)) {
+                engineError = switchError;
+                return;
+            }
+        }
+        if (!engineStarted && keyLoaded && storeOpen) {
+            std::string engError;
+            if (!startEngine(&engError)) {
+                engineError = engError;
+            } else {
+                engineError.clear();
+            }
+        }
+    }
+
     void shutdown() {
+        unmountIfMounted();
         stopEngine();
         if (backendStarted) {
             client.stop();
             backendStarted = false;
         }
-        if (storeOpen) {
-            store.close();
-            storeOpen = false;
-        }
+        closeStore();
         if (keyLoaded) {
             key.wipe();
             keyLoaded = false;
         }
+        if (tdlibKeyLoaded) {
+            tdlibKey.wipe();
+            tdlibKeyLoaded = false;
+        }
+        wipeString(vaultPassphrase);
         driveMounted = false;
     }
 };
@@ -230,7 +346,9 @@ struct ApplicationController::Impl {
 // Construction / lifecycle
 // ---------------------------------------------------------------------------
 ApplicationController::ApplicationController() : impl_(std::make_unique<Impl>()) {
-    impl_->paths = makePaths();
+    impl_->paths = app::legacyPaths(
+        std::filesystem::path(TdlibClient::defaultDataRoot()));
+    impl_->winfspPresent = winfspInstalled();
 }
 
 ApplicationController::~ApplicationController() {
@@ -245,6 +363,10 @@ bool ApplicationController::initialize(std::string* error) {
     std::error_code ec;
     std::filesystem::create_directories(impl_->paths.root, ec);
 
+    // Start in the scope of the last account used on this device (legacy
+    // locations for the primary account). Once Telegram reports a signed-in
+    // account, refreshScope() re-targets the open scope if needed.
+    impl_->paths = app::offlineScopePaths(impl_->paths.root);
     if (!impl_->openKey(error)) {
         impl_->lastError = error ? *error : "cannot load master key";
         return false;
@@ -259,20 +381,26 @@ bool ApplicationController::initialize(std::string* error) {
     if (!impl_->startTelegram(&tgError)) {
         impl_->telegramError = tgError;
         if (error) *error = tgError;
-        // Continue: engine can start once Telegram is ready, but the engine's
-        // uploads would fail. We still start it so metadata reads work.
+        // Continue: the engine can still serve the local metadata/cache.
     }
-    // Engine start may fail if Telegram never came up; keep the reason.
-    std::string engError;
-    if (!impl_->startEngine(&engError)) {
-        impl_->engineError = engError;
-        if (error && impl_->telegramError.empty()) *error = engError;
+    // If the persisted Telegram session is authorized, align the scope with
+    // the real account and start the engine. Otherwise the engine is started
+    // on the offline scope so mounted drives keep working without network.
+    if (impl_->backendStarted && impl_->client.authState() == AuthState::Ready) {
+        impl_->refreshScope();
+    } else {
+        std::string engError;
+        if (!impl_->startEngine(&engError)) {
+            impl_->engineError = engError;
+            if (error && impl_->telegramError.empty()) *error = engError;
+        }
     }
     return true;
 }
 
 bool ApplicationController::startEngine(std::string* error) {
     std::lock_guard<std::mutex> g(impl_->mu);
+    impl_->refreshScope();
     if (impl_->startEngine(error)) {
         impl_->engineError.clear();
         return true;
@@ -296,6 +424,7 @@ void ApplicationController::setEventCallback(EventCallback cb) {
 // ---------------------------------------------------------------------------
 StatusSnapshot ApplicationController::snapshot() const {
     std::lock_guard<std::mutex> g(impl_->mu);
+    impl_->refreshScope();
     StatusSnapshot s;
 
     s.telegramStarted = impl_->backendStarted;
@@ -331,14 +460,21 @@ StatusSnapshot ApplicationController::snapshot() const {
     if (!impl_->engineError.empty()) s.engineError = impl_->engineError;
 
     if (impl_->storeOpen) {
-        s.metadataSyncedBytes = impl_->store.syncedBytes();
-        s.metadataPendingBytes = impl_->store.pendingBytes();
+        const std::uint64_t version = impl_->store.mutationVersion();
+        if (version != impl_->cachedMetaVersion) {
+            impl_->cachedMetaSynced = impl_->store.syncedBytes();
+            impl_->cachedMetaPending = impl_->store.pendingBytes();
+            impl_->cachedMetaVersion = version;
+        }
+        s.metadataSyncedBytes = impl_->cachedMetaSynced;
+        s.metadataPendingBytes = impl_->cachedMetaPending;
+        s.metadataVersion = version;
         s.rootNodeId = kRootId;
     }
 
     s.driveMounted = impl_->driveMounted.load();
     s.driveLetter = impl_->driveLetter;
-    s.winfspAvailable = winfspInstalled();
+    s.winfspAvailable = impl_->winfspPresent;
     return s;
 }
 
@@ -449,6 +585,13 @@ bool ApplicationController::logOutTelegram(std::string* error) {
         if (error) *error = "Telegram is not available in this session.";
         return false;
     }
+    // Stop local work before revoking the session so a signed-out account can
+    // never keep uploading. The next sign-in (any account) re-resolves its own
+    // scope and starts the engine again.
+    impl_->unmountIfMounted();
+    impl_->stopEngine();
+    wipeString(impl_->vaultPassphrase);
+    impl_->vaultBackedUpVersion = 0;
     impl_->client.logOut();
     return true;
 }
@@ -464,6 +607,7 @@ bool ApplicationController::telegramAuthorized() const {
 // ---------------------------------------------------------------------------
 bool ApplicationController::mountDrive(std::string_view driveLetter, std::string* error) {
     std::lock_guard<std::mutex> g(impl_->mu);
+    impl_->refreshScope();
     if (impl_->volume && impl_->volume->mounted()) {
         if (error) *error = "A NYXO volume is already mounted.";
         return false;
@@ -506,11 +650,7 @@ bool ApplicationController::mountDrive(std::string_view driveLetter, std::string
 
 void ApplicationController::unmountDrive() {
     std::lock_guard<std::mutex> g(impl_->mu);
-    if (impl_->volume) {
-        impl_->volume->unmount();
-        impl_->volume.reset();
-    }
-    impl_->driveMounted = false;
+    impl_->unmountIfMounted();
 }
 
 bool ApplicationController::driveMounted() const {
@@ -522,9 +662,12 @@ bool ApplicationController::driveMounted() const {
 // ---------------------------------------------------------------------------
 std::vector<TransferRow> ApplicationController::transfers() const {
     std::lock_guard<std::mutex> g(impl_->mu);
-    std::vector<TransferRow> rows;
-    if (!impl_->storeOpen || !impl_->engineStarted) return rows;
+    impl_->refreshScope();
+    if (!impl_->storeOpen || !impl_->engineStarted) return {};
+    const std::uint64_t version = impl_->store.mutationVersion();
+    if (version == impl_->cachedTransfersVersion) return impl_->cachedTransfers;
 
+    std::vector<TransferRow> rows;
     // Every node that is not Synced is, by definition, still being worked on.
     for (const SyncState state :
          {SyncState::LocalPending, SyncState::Uploading, SyncState::Downloading,
@@ -548,14 +691,18 @@ std::vector<TransferRow> ApplicationController::transfers() const {
             rows.push_back(std::move(row));
         }
     }
+    impl_->cachedTransfersVersion = version;
+    impl_->cachedTransfers = rows;
     return rows;
 }
 
 std::vector<ActivityRow> ApplicationController::recentActivity() const {
     std::lock_guard<std::mutex> g(impl_->mu);
-    std::vector<ActivityRow> rows;
-    if (!impl_->storeOpen) return rows;
+    if (!impl_->storeOpen) return {};
+    const std::uint64_t version = impl_->store.mutationVersion();
+    if (version == impl_->cachedActivityVersion) return impl_->cachedActivity;
 
+    std::vector<ActivityRow> rows;
     for (const Node& node : impl_->store.nodesInState(SyncState::Synced)) {
         if (node.type != NodeType::File) continue;
         ActivityRow row;
@@ -566,6 +713,8 @@ std::vector<ActivityRow> ApplicationController::recentActivity() const {
         rows.push_back(std::move(row));
         if (rows.size() >= 50) break;
     }
+    impl_->cachedActivityVersion = version;
+    impl_->cachedActivity = rows;
     return rows;
 }
 
@@ -627,12 +776,12 @@ bool ApplicationController::saveSettings(const app::UserSettings& settings, std:
         impl_->desiredConcurrency = std::max<std::size_t>(1, settings.uploadConcurrency);
         impl_->driveLetter = settings.driveLetter;
     }
-    const app::SettingsStore store(impl_->paths.settingsFile);
+    const app::SettingsStore store(impl_->paths.root / "settings.ini");
     return store.save(settings, error);
 }
 
 bool ApplicationController::autoMountDrive(std::string* error) {
-    const app::SettingsStore store(impl_->paths.settingsFile);
+    const app::SettingsStore store(impl_->paths.root / "settings.ini");
     const app::UserSettings settings = store.load();
     if (!settings.autoMount) {
         if (error) *error = "Automatic mounting is turned off in the settings.";
@@ -671,6 +820,171 @@ bool ApplicationController::setStartWithWindows(bool enabled, std::string* error
     app::UserSettings current = settings();
     current.autoMount = enabled;
     return saveSettings(current, error);
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted index vault
+// ---------------------------------------------------------------------------
+VaultStatus ApplicationController::vaultStatus() const {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    impl_->refreshScope();
+    VaultStatus s;
+    s.passphraseSet = !impl_->vaultPassphrase.empty();
+    s.lastOk = impl_->vaultLastOk;
+    s.lastMessage = impl_->vaultMessage;
+    s.backedUpVersion = impl_->vaultBackedUpVersion;
+    if (impl_->backendStarted) {
+        s.telegramReady = impl_->client.authState() == AuthState::Ready;
+        if (s.telegramReady) {
+            const AccountInfo acct = impl_->client.account();
+            if (acct.userId > 0) s.accountId = static_cast<std::uint64_t>(acct.userId);
+        }
+    }
+    if (impl_->storeOpen) s.metadataVersion = impl_->store.mutationVersion();
+    return s;
+}
+
+bool ApplicationController::setVaultPassphrase(std::string_view passphrase, std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    if (passphrase.size() < 8) {
+        if (error) *error = "Use a vault passphrase with at least 8 characters.";
+        return false;
+    }
+    wipeString(impl_->vaultPassphrase);
+    impl_->vaultPassphrase.assign(passphrase);
+    return true;
+}
+
+void ApplicationController::clearVaultPassphrase() {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    wipeString(impl_->vaultPassphrase);
+}
+
+bool ApplicationController::backupVault(std::string* info, std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    impl_->refreshScope();
+    auto fail = [&](std::string message) {
+        impl_->vaultLastOk = false;
+        impl_->vaultMessage = message;
+        if (error) *error = message;
+        return false;
+    };
+    if (impl_->vaultPassphrase.empty()) {
+        return fail("Enter a vault passphrase first. It protects the backup key and is never stored.");
+    }
+    if (!impl_->backendStarted || impl_->client.authState() != AuthState::Ready) {
+        return fail("Sign in to Telegram before backing up the vault.");
+    }
+    const AccountInfo acct = impl_->client.account();
+    if (acct.userId <= 0) return fail("Telegram did not report the signed-in account id yet.");
+    if (!impl_->storeOpen || !impl_->keyLoaded) {
+        return fail("The local metadata store or master key is not open.");
+    }
+
+    const std::uint64_t versionAtStart = impl_->store.mutationVersion();
+    const auto result = vault::backupToTelegram(
+        impl_->client, impl_->store, impl_->key, static_cast<std::uint64_t>(acct.userId),
+        impl_->vaultPassphrase, impl_->paths.root / "vault-tmp");
+    if (!result.ok) {
+        return fail(result.error.empty() ? "Telegram rejected the vault backup." : result.error);
+    }
+    impl_->vaultBackedUpVersion = versionAtStart;
+    std::string message = std::format(
+        "Encrypted vault backup saved to Telegram ({} item(s), {} older snapshot(s) removed).",
+        result.nodes, result.deletedOld);
+    if (!result.warnings.empty()) {
+        message += std::format(" {} warning(s): {}", result.warnings.size(), result.warnings.front());
+    }
+    impl_->vaultLastOk = true;
+    impl_->vaultMessage = message;
+    if (info) *info = message;
+    return true;
+}
+
+bool ApplicationController::restoreVault(std::string* info, std::string* error) {
+    std::lock_guard<std::mutex> g(impl_->mu);
+    impl_->refreshScope();
+    auto fail = [&](std::string message) {
+        impl_->vaultLastOk = false;
+        impl_->vaultMessage = message;
+        if (error) *error = message;
+        return false;
+    };
+    if (impl_->vaultPassphrase.empty()) {
+        return fail("Enter the vault passphrase you used when backing up, then try again.");
+    }
+    if (!impl_->backendStarted || impl_->client.authState() != AuthState::Ready) {
+        return fail("Sign in to Telegram before restoring the vault.");
+    }
+    const AccountInfo acct = impl_->client.account();
+    if (acct.userId <= 0) return fail("Telegram did not report the signed-in account id yet.");
+    if (!impl_->storeOpen || !impl_->keyLoaded) {
+        return fail("The local metadata store or master key is not open.");
+    }
+    const auto userId = static_cast<std::uint64_t>(acct.userId);
+
+    vault::VaultRestoreResult opened =
+        vault::openLatestVault(impl_->client, userId, impl_->vaultPassphrase);
+    if (!opened.found) {
+        opened.key.wipe();
+        return fail(opened.error.empty()
+                        ? "No vault backup was found in Saved Messages for this account."
+                        : opened.error);
+    }
+    if (!opened.ok) {
+        opened.key.wipe();
+        return fail(opened.error.empty() ? "The vault backup could not be opened." : opened.error);
+    }
+
+    const bool keyDiffers = !sameKey(opened.key, impl_->key);
+    const std::size_t localNodes = impl_->store.allNodes().size();
+    if (keyDiffers && localNodes > 1) {
+        opened.key.wipe();
+        wipeString(opened.snapshotJson);
+        return fail(
+            "This device already has local files for this account encrypted with a different "
+            "key. Restore on a fresh install instead, or keep this device's copy.");
+    }
+    if (keyDiffers) {
+        // Fresh local store: adopt the vault's master key and persist it under
+        // DPAPI before applying the snapshot, so the next start opens the same
+        // account data.
+        std::string saveError;
+        if (!saveKeyFile(impl_->paths.keyFile, opened.key, &saveError)) {
+            opened.key.wipe();
+            wipeString(opened.snapshotJson);
+            return fail("Could not save the restored master key: " + saveError);
+        }
+        impl_->unmountIfMounted();
+        impl_->stopEngine();
+        impl_->key.wipe();
+        impl_->key = opened.key;
+        impl_->keyLoaded = true;
+        std::string engError;
+        if (!impl_->startEngine(&engError)) impl_->engineError = engError;
+    }
+    opened.key.wipe();
+
+    std::size_t restored = 0;
+    bool hadLocalNodes = false;
+    std::vector<std::string> warnings;
+    std::string restoreError;
+    const bool ok = vault::restoreSnapshotJson(impl_->store, opened.snapshotJson, userId, &restored,
+                                               &hadLocalNodes, &warnings, &restoreError);
+    wipeString(opened.snapshotJson);
+    if (!ok) {
+        return fail(restoreError.empty() ? "The vault snapshot could not be restored." : restoreError);
+    }
+    impl_->vaultBackedUpVersion = warnings.empty() ? impl_->store.mutationVersion() : 0;
+    std::string message =
+        std::format("Restored {} item(s) from the encrypted Telegram backup.", restored);
+    if (!warnings.empty()) {
+        message += std::format(" {} warning(s): {}", warnings.size(), warnings.front());
+    }
+    impl_->vaultLastOk = true;
+    impl_->vaultMessage = message;
+    if (info) *info = message;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

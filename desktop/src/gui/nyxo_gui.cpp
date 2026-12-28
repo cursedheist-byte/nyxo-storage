@@ -27,6 +27,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QAbstractButton>
@@ -247,6 +248,7 @@ void NyxoApplication::onQuitRequested() {
 
 NyxoApplication::~NyxoApplication() {
     pollTimer_.stop();
+    if (vaultWorker_.joinable()) vaultWorker_.join();
 }
 
 void NyxoApplication::closeEvent(QCloseEvent* event) {
@@ -458,6 +460,67 @@ void NyxoApplication::buildSettingsPage(QTabWidget* tabs) {
     recoveryLayout->addWidget(retry);
     layout->addWidget(recoveryGroup);
 
+    // Encrypted index vault: makes this account's files restorable on another
+    // PC (Windows<->Windows) or after a fresh install. The snapshot is sealed
+    // with the account master key; the master key itself is wrapped with a key
+    // derived from this passphrase (PBKDF2-HMAC-SHA256, 300 000 rounds) before
+    // it is uploaded to Telegram Saved Messages. The passphrase stays in memory
+    // for this session only and is never written to disk.
+    auto* vaultGroup = new QGroupBox(QStringLiteral("Encrypted vault backup"), page);
+    auto* vaultLayout = new QVBoxLayout(vaultGroup);
+    vaultLayout->setSpacing(10);
+    auto* vaultHint = new QLabel(
+        QStringLiteral("Back up this account's encrypted file index to Telegram so it can be "
+                       "restored on another Windows PC or a fresh install. The passphrase is "
+                       "kept in memory for this session only and is never stored or sent."),
+        vaultGroup);
+    vaultHint->setObjectName("hint");
+    vaultHint->setWordWrap(true);
+    vaultLayout->addWidget(vaultHint);
+
+    vaultStateLabel = new QLabel(QStringLiteral("Passphrase: not set"), vaultGroup);
+    vaultStateLabel->setObjectName("hint");
+    vaultStateLabel->setWordWrap(true);
+    vaultLayout->addWidget(vaultStateLabel);
+
+    auto* vaultPassRow = new QHBoxLayout;
+    vaultPassphraseEdit = new QLineEdit(vaultGroup);
+    vaultPassphraseEdit->setEchoMode(QLineEdit::Password);
+    vaultPassphraseEdit->setPlaceholderText(QStringLiteral("Vault passphrase (8+ characters)"));
+    vaultPassphraseEdit->setMinimumWidth(220);
+    vaultPassRow->addWidget(vaultPassphraseEdit, 1);
+    vaultPassphraseSetButton = new QPushButton(QStringLiteral("Set passphrase"), vaultGroup);
+    connect(vaultPassphraseSetButton, &QPushButton::clicked, this,
+            &NyxoApplication::onVaultPassphraseSet);
+    vaultPassRow->addWidget(vaultPassphraseSetButton);
+    vaultLayout->addLayout(vaultPassRow);
+
+    auto* vaultActionRow = new QHBoxLayout;
+    vaultPassphraseClearButton = new QPushButton(QStringLiteral("Forget passphrase"), vaultGroup);
+    connect(vaultPassphraseClearButton, &QPushButton::clicked, this,
+            &NyxoApplication::onVaultPassphraseClear);
+    vaultActionRow->addWidget(vaultPassphraseClearButton);
+    vaultActionRow->addStretch();
+    vaultBackupButton = new QPushButton(QStringLiteral("Back up now"), vaultGroup);
+    vaultBackupButton->setObjectName("primary");
+    connect(vaultBackupButton, &QPushButton::clicked, this, &NyxoApplication::onVaultBackupNow);
+    vaultActionRow->addWidget(vaultBackupButton);
+    vaultRestoreButton = new QPushButton(QStringLiteral("Restore from Telegram"), vaultGroup);
+    connect(vaultRestoreButton, &QPushButton::clicked, this, &NyxoApplication::onVaultRestore);
+    vaultActionRow->addWidget(vaultRestoreButton);
+    vaultLayout->addLayout(vaultActionRow);
+
+    vaultAutoCheck = new QCheckBox(
+        QStringLiteral("Automatically back up changes while the passphrase is set"), vaultGroup);
+    vaultAutoCheck->setChecked(false);
+    vaultLayout->addWidget(vaultAutoCheck);
+
+    vaultStatusLabel = new QLabel(QStringLiteral("No vault action this session."), vaultGroup);
+    vaultStatusLabel->setObjectName("hint");
+    vaultStatusLabel->setWordWrap(true);
+    vaultLayout->addWidget(vaultStatusLabel);
+    layout->addWidget(vaultGroup);
+
     auto* aboutGroup = new QGroupBox(QStringLiteral("Data location"), page);
     auto* aboutLayout = new QVBoxLayout(aboutGroup);
     dataRootLabel = new QLabel(QString::fromStdString(controller_.dataRoot().string()), aboutGroup);
@@ -497,7 +560,10 @@ void NyxoApplication::buildSettingsPage(QTabWidget* tabs) {
 // ---------------------------------------------------------------------------
 void NyxoApplication::updateBadge(QLabel* label, const QString& text, bool ok) {
     // Monochrome by design: an "on" badge is solid black, everything else is a
-    // soft grey pill. No colour coding, no accent hue.
+    // soft grey pill. No colour coding, no accent hue. Re-polishing restyles
+    // the widget, so only do it when the text or state actually changed; the
+    // old code churned the style on every 1 s poll.
+    if (label->text() == text && label->property("ok").toBool() == ok) return;
     label->setText(text);
     label->setProperty("ok", ok);
     label->style()->unpolish(label);
@@ -511,7 +577,7 @@ void NyxoApplication::refresh() {
     // so the badge reports authorization first and connection second.
     const bool networkReady = s.telegramConnection ==
         static_cast<int>(telegram::ConnectionState::Ready);
-    const bool signedIn = controller_.telegramAuthorized();
+    const bool signedIn = s.authState == static_cast<int>(telegram::AuthState::Ready);
     if (signedIn) {
         updateBadge(telegramBadge, QStringLiteral("Telegram \u00b7 Signed in"), true);
     } else if (networkReady) {
@@ -528,7 +594,7 @@ void NyxoApplication::refresh() {
                 s.driveMounted);
 
     // Account.
-    if (controller_.telegramAuthorized()) {
+    if (signedIn) {
         accountLabel->setText(s.accountName.empty()
                                   ? QStringLiteral("Signed in to Telegram")
                                   : QString::fromStdString(s.accountName));
@@ -562,27 +628,56 @@ void NyxoApplication::refresh() {
     virtualCapacity->setText(QStringLiteral("1 PB virtual namespace · %1 active uploads")
                                  .arg(s.activeUploads));
 
-    // Stored files.
+    // Stored files. The controller caches the rows against the metadata
+    // mutation version; only rebuild the cells when the contents really differ.
     const auto activity = controller_.recentActivity();
-    activityTable->setRowCount(static_cast<int>(activity.size()));
-    for (int i = 0; i < static_cast<int>(activity.size()); ++i) {
-        const auto& r = activity[static_cast<std::size_t>(i)];
-        activityTable->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(r.name)));
-        activityTable->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(r.direction)));
-        activityTable->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(r.state)));
-        activityTable->setItem(i, 3,
-            new QTableWidgetItem(bytes(r.bytes)));
+    std::string activitySig;
+    for (const auto& r : activity) {
+        activitySig += r.name;
+        activitySig += '\x1f';
+        activitySig += r.direction;
+        activitySig += '\x1f';
+        activitySig += r.state;
+        activitySig += '\x1f';
+        activitySig += std::to_string(r.bytes);
+        activitySig += '\x1e';
+    }
+    if (activitySig != lastActivitySig_) {
+        lastActivitySig_ = std::move(activitySig);
+        activityTable->setRowCount(static_cast<int>(activity.size()));
+        for (int i = 0; i < static_cast<int>(activity.size()); ++i) {
+            const auto& r = activity[static_cast<std::size_t>(i)];
+            activityTable->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(r.name)));
+            activityTable->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(r.direction)));
+            activityTable->setItem(i, 2, new QTableWidgetItem(QString::fromStdString(r.state)));
+            activityTable->setItem(i, 3,
+                new QTableWidgetItem(bytes(r.bytes)));
+        }
     }
 
     // Transfers.
     const auto rows = controller_.transfers();
-    transfersTable->setRowCount(static_cast<int>(rows.size()));
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
-        const auto& r = rows[static_cast<std::size_t>(i)];
-        transfersTable->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(r.name)));
-        transfersTable->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(r.state)));
-        transfersTable->setItem(i, 2, new QTableWidgetItem(bytes(r.uploaded)));
-        transfersTable->setItem(i, 3, new QTableWidgetItem(bytes(r.size)));
+    std::string transfersSig;
+    for (const auto& r : rows) {
+        transfersSig += r.name;
+        transfersSig += '\x1f';
+        transfersSig += r.state;
+        transfersSig += '\x1f';
+        transfersSig += std::to_string(r.uploaded);
+        transfersSig += '\x1f';
+        transfersSig += std::to_string(r.size);
+        transfersSig += '\x1e';
+    }
+    if (transfersSig != lastTransfersSig_) {
+        lastTransfersSig_ = std::move(transfersSig);
+        transfersTable->setRowCount(static_cast<int>(rows.size()));
+        for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+            const auto& r = rows[static_cast<std::size_t>(i)];
+            transfersTable->setItem(i, 0, new QTableWidgetItem(QString::fromStdString(r.name)));
+            transfersTable->setItem(i, 1, new QTableWidgetItem(QString::fromStdString(r.state)));
+            transfersTable->setItem(i, 2, new QTableWidgetItem(bytes(r.uploaded)));
+            transfersTable->setItem(i, 3, new QTableWidgetItem(bytes(r.size)));
+        }
     }
     transferSummary->setText(rows.empty()
         ? QStringLiteral("No transfers in progress")
@@ -608,6 +703,82 @@ void NyxoApplication::refresh() {
     } else {
         mountButton->setToolTip(QString());
     }
+
+    // Vault controls and optional automatic backup.
+    const VaultStatus v = controller_.vaultStatus();
+    vaultStateLabel->setText(v.passphraseSet
+        ? QStringLiteral("Passphrase: set for this session (kept in memory only, not stored)")
+        : QStringLiteral("Passphrase: not set"));
+    const bool canTransfer = v.passphraseSet && v.accountId != 0 && !vaultBusy_;
+    updateVaultControls(v.passphraseSet, canTransfer);
+    if (!vaultBusy_) {
+        vaultStatusLabel->setText(v.lastMessage.empty()
+            ? QStringLiteral("No vault action this session.")
+            : QString::fromStdString(v.lastMessage));
+    }
+    const bool autoBackup = vaultAutoCheck->isChecked();
+    if (autoBackup && v.passphraseSet && v.accountId != 0 && !vaultBusy_) {
+        if (s.metadataVersion != lastSeenMetadataVersion_) {
+            lastSeenMetadataVersion_ = s.metadataVersion;
+            metadataStableTicks_ = 0;
+        } else if (metadataStableTicks_ < 1000) {
+            ++metadataStableTicks_;
+        }
+        // Wait ~20 s of quiet after the last metadata change so a burst of
+        // writes produces one snapshot instead of many uploads.
+        if (s.metadataVersion > v.backedUpVersion &&
+            s.metadataVersion != lastAutoBackupAttemptVersion_ &&
+            metadataStableTicks_ >= 20) {
+            lastAutoBackupAttemptVersion_ = s.metadataVersion;
+            startVaultBackup(true);
+        }
+    } else {
+        lastSeenMetadataVersion_ = s.metadataVersion;
+        metadataStableTicks_ = 0;
+    }
+}
+
+void NyxoApplication::updateVaultControls(bool passphraseSet, bool canTransfer) {
+    if (vaultBackupButton) vaultBackupButton->setEnabled(canTransfer);
+    if (vaultRestoreButton) vaultRestoreButton->setEnabled(canTransfer);
+    if (vaultPassphraseClearButton) vaultPassphraseClearButton->setEnabled(passphraseSet && !vaultBusy_);
+    if (vaultPassphraseSetButton) vaultPassphraseSetButton->setEnabled(!vaultBusy_);
+    if (vaultPassphraseEdit) vaultPassphraseEdit->setEnabled(!vaultBusy_);
+    if (vaultAutoCheck) vaultAutoCheck->setEnabled(passphraseSet && !vaultBusy_);
+}
+
+void NyxoApplication::applyVaultPassphraseField() {
+    if (!vaultPassphraseEdit || vaultPassphraseEdit->text().isEmpty()) return;
+    std::string error;
+    if (!controller_.setVaultPassphrase(vaultPassphraseEdit->text().toStdString(), &error)) {
+        QMessageBox::warning(this, QStringLiteral("Vault passphrase"),
+                             QString::fromStdString(error));
+        return;
+    }
+    vaultPassphraseEdit->clear();
+}
+
+void NyxoApplication::startVaultBackup(bool automatic) {
+    if (vaultBusy_) return;
+    if (vaultWorker_.joinable()) vaultWorker_.join();
+    vaultBusy_ = true;
+    updateVaultControls(true, false);
+    vaultStatusLabel->setText(automatic
+        ? QStringLiteral("Automatically backing up the encrypted index to Telegram...")
+        : QStringLiteral("Backing up the encrypted index to Telegram..."));
+    vaultWorker_ = std::thread([this, automatic] {
+        std::string info;
+        std::string error;
+        const bool ok = controller_.backupVault(&info, &error);
+        QMetaObject::invokeMethod(this, [this, ok, info, error, automatic] {
+            vaultBusy_ = false;
+            if (!ok && !automatic) {
+                QMessageBox::warning(this, QStringLiteral("Vault backup"),
+                                     QString::fromStdString(error));
+            }
+            refresh();
+        }, Qt::QueuedConnection);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -740,6 +911,85 @@ void NyxoApplication::onRetryFailed() {
                                      .arg(requeued));
     }
     refresh();
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted vault actions
+// ---------------------------------------------------------------------------
+void NyxoApplication::onVaultPassphraseSet() {
+    if (!vaultPassphraseEdit) return;
+    const std::string passphrase = vaultPassphraseEdit->text().toStdString();
+    std::string error;
+    if (passphrase.size() < 8) {
+        QMessageBox::information(this, QStringLiteral("Vault passphrase"),
+                                 QStringLiteral("Use a vault passphrase with at least 8 characters. "
+                                                "It protects the backup and is never stored."));
+        return;
+    }
+    if (!controller_.setVaultPassphrase(passphrase, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Vault passphrase"),
+                             QString::fromStdString(error));
+        return;
+    }
+    vaultPassphraseEdit->clear();
+    vaultStatusLabel->setText(
+        QStringLiteral("Passphrase set for this session. Back up now, or enable automatic backup."));
+    refresh();
+}
+
+void NyxoApplication::onVaultPassphraseClear() {
+    controller_.clearVaultPassphrase();
+    if (vaultPassphraseEdit) vaultPassphraseEdit->clear();
+    vaultStatusLabel->setText(QStringLiteral("Vault passphrase forgotten."));
+    refresh();
+}
+
+void NyxoApplication::onVaultBackupNow() {
+    if (vaultBusy_) return;
+    applyVaultPassphraseField();
+    if (controller_.vaultStatus().passphraseSet) {
+        lastAutoBackupAttemptVersion_ = 0;
+        startVaultBackup(false);
+    } else {
+        refresh();
+    }
+}
+
+void NyxoApplication::onVaultRestore() {
+    if (vaultBusy_) return;
+    applyVaultPassphraseField();
+    if (!controller_.vaultStatus().passphraseSet) {
+        refresh();
+        return;
+    }
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("Restore from Telegram"),
+        QStringLiteral("Restore this account's encrypted file index from the latest Telegram "
+                       "vault backup?\n\nExisting local files are kept; a file whose local "
+                       "content differs from the backup is never overwritten."));
+    if (answer != QMessageBox::Yes) return;
+    vaultBusy_ = true;
+    if (vaultWorker_.joinable()) vaultWorker_.join();
+    updateVaultControls(true, false);
+    vaultStatusLabel->setText(QStringLiteral("Downloading and opening the encrypted vault..."));
+    vaultWorker_ = std::thread([this] {
+        std::string info;
+        std::string error;
+        const bool ok = controller_.restoreVault(&info, &error);
+        QMetaObject::invokeMethod(this, [this, ok, info, error] {
+            vaultBusy_ = false;
+            if (ok) {
+                QMessageBox::information(this, QStringLiteral("Restore from Telegram"),
+                                         QString::fromStdString(info));
+            } else {
+                QMessageBox::warning(this, QStringLiteral("Restore from Telegram"),
+                                     QString::fromStdString(error));
+            }
+            lastSeenMetadataVersion_ = 0;
+            metadataStableTicks_ = 0;
+            refresh();
+        }, Qt::QueuedConnection);
+    });
 }
 
 // ---------------------------------------------------------------------------

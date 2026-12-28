@@ -23,6 +23,17 @@ class EngineSettings(context: Context) {
             prefs.edit().putInt(KEY_CACHE, value.coerceIn(MIN_CACHE_MB, MAX_CACHE_MB)).apply()
         }
 
+    /**
+     * Whether the encrypted index vault is uploaded automatically (after the
+     * metadata has been quiet) while a vault passphrase is set for the session.
+     * The passphrase itself is never persisted.
+     */
+    var vaultAutoBackup: Boolean
+        get() = prefs.getBoolean(KEY_VAULT_AUTO_BACKUP, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_VAULT_AUTO_BACKUP, value).apply()
+        }
+
     /** Parallel block uploads. Above 2 can trip Telegram's flood limits. */
     var uploadConcurrency: Int
         get() = prefs.getInt(KEY_CONCURRENCY, DEFAULT_CONCURRENCY)
@@ -35,6 +46,7 @@ class EngineSettings(context: Context) {
     companion object {
         private const val KEY_CACHE = "cacheMegabytes"
         private const val KEY_CONCURRENCY = "uploadConcurrency"
+        private const val KEY_VAULT_AUTO_BACKUP = "vaultAutoBackup"
 
         const val MIN_CACHE_MB = 32
         const val MAX_CACHE_MB = 4096

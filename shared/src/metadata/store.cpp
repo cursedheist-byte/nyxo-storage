@@ -187,6 +187,11 @@ struct MetadataStore::Impl {
     sqlite3* db = nullptr;
     std::string path;
     mutable std::recursive_mutex mu;
+    // Incremented by every mutation (and by open/close). Callers use it as a
+    // cheap cache stamp for derived aggregates.
+    std::uint64_t version = 1;
+
+    void touch() { ++version; }
 
     std::string err() const { return db != nullptr ? sqlite3_errmsg(db) : "database is not open"; }
 
@@ -206,22 +211,22 @@ struct MetadataStore::Impl {
     }
 
     bool migrate(std::string* error) {
-        int version = 0;
+        int schemaVersion = 0;
         {
             Stmt s(db, "PRAGMA user_version");
-            if (s.row()) version = s.integer(0);
+            if (s.row()) schemaVersion = s.integer(0);
         }
-        if (version > kSchemaVersion) {
+        if (schemaVersion > kSchemaVersion) {
             if (error) {
                 *error = std::format("metadata schema version {} is newer than this build supports ({})",
-                                     version, kSchemaVersion);
+                                     schemaVersion, kSchemaVersion);
             }
             return false;
         }
-        if (version == kSchemaVersion) return true;
+        if (schemaVersion == kSchemaVersion) return true;
 
         if (!exec("BEGIN IMMEDIATE", error)) return false;
-        if (version < 1) {
+        if (schemaVersion < 1) {
             if (!exec(kSchemaSql, error)) {
                 exec("ROLLBACK", nullptr);
                 return false;
@@ -306,6 +311,7 @@ bool MetadataStore::open(const std::string& path, std::string* error) {
         close();
         return false;
     }
+    impl_->touch();
     return true;
 }
 
@@ -315,6 +321,7 @@ void MetadataStore::close() {
         sqlite3_close(impl_->db);
         impl_->db = nullptr;
         impl_->path.clear();
+        impl_->touch();
     }
 }
 
@@ -482,6 +489,16 @@ std::vector<Node> MetadataStore::nodesInState(SyncState state) const {
     return out;
 }
 
+std::vector<Node> MetadataStore::allNodes() const {
+    std::lock_guard lock(impl_->mu);
+    std::vector<Node> out;
+    if (impl_->db == nullptr) return out;
+    const std::string sql = std::string("SELECT ") + kNodeCols + " FROM nodes ORDER BY id";
+    Stmt s(impl_->db, sql.c_str());
+    while (s.row()) out.push_back(readNode(s));
+    return out;
+}
+
 std::int64_t MetadataStore::insertNode(const Node& in, std::string* error) {
     std::lock_guard lock(impl_->mu);
     if (impl_->db == nullptr) {
@@ -520,7 +537,51 @@ std::int64_t MetadataStore::insertNode(const Node& in, std::string* error) {
         impl_->fail(error, "cannot create node");
         return 0;
     }
+    impl_->touch();
     return sqlite3_last_insert_rowid(impl_->db);
+}
+
+std::int64_t MetadataStore::insertNodeWithId(const Node& in, std::string* error) {
+    std::lock_guard lock(impl_->mu);
+    if (impl_->db == nullptr) {
+        if (error) *error = "database is not open";
+        return 0;
+    }
+    if (in.id <= 1 || in.parentId <= 0 || !isValidName(in.name)) {
+        if (error) *error = "invalid explicit node id, parent or name";
+        return 0;
+    }
+    {
+        Stmt parent(impl_->db, "SELECT type FROM nodes WHERE id = ?");
+        parent.bindInt64(1, in.parentId);
+        if (!parent.row() || parent.integer(0) != static_cast<int>(NodeType::Directory)) {
+            if (error) *error = "parent directory does not exist";
+            return 0;
+        }
+    }
+    Stmt s(impl_->db,
+           "INSERT INTO nodes(id, parent_id, name, name_key, type, size, attributes, created_at, "
+           "modified_at, accessed_at, sync_state, generation, hash) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    s.bindInt64(1, in.id);
+    s.bindInt64(2, in.parentId);
+    s.bindText(3, in.name);
+    s.bindText(4, foldCase(in.name));
+    s.bindInt(5, static_cast<int>(in.type));
+    s.bindInt64(6, static_cast<std::int64_t>(in.size));
+    s.bindInt64(7, static_cast<std::int64_t>(in.attributes));
+    s.bindInt64(8, in.createdAt);
+    s.bindInt64(9, in.modifiedAt);
+    s.bindInt64(10, in.accessedAt);
+    s.bindInt(11, static_cast<int>(in.sync));
+    s.bindInt64(12, static_cast<std::int64_t>(in.generation));
+    s.bindText(13, in.hash);
+    if (s.step() != SQLITE_DONE) {
+        impl_->fail(error, "cannot restore node");
+        return 0;
+    }
+    impl_->touch();
+    return in.id;
 }
 
 bool MetadataStore::updateNode(const Node& in, std::string* error) {
@@ -543,6 +604,7 @@ bool MetadataStore::updateNode(const Node& in, std::string* error) {
         if (error) *error = "node does not exist";
         return false;
     }
+    impl_->touch();
     return true;
 }
 
@@ -591,6 +653,7 @@ bool MetadataStore::renameNode(std::int64_t id, std::int64_t newParentId,
         if (error) *error = "node does not exist";
         return false;
     }
+    impl_->touch();
     return true;
 }
 
@@ -608,6 +671,7 @@ bool MetadataStore::deleteNodeTree(std::int64_t id, std::string* error) {
         if (error) *error = "node does not exist";
         return false;
     }
+    impl_->touch();
     return true;
 }
 
@@ -639,6 +703,7 @@ bool MetadataStore::upsertSegment(const Segment& seg, std::string* error) {
     s.bindText(10, seg.sha256);
     s.bindText(11, seg.stagingPath);
     if (s.step() != SQLITE_DONE) return impl_->fail(error, "cannot store segment");
+    impl_->touch();
     return true;
 }
 
@@ -698,6 +763,7 @@ bool MetadataStore::upsertChunk(const ChunkRecord& c, std::string* error) {
     s.bindText(6, c.sha256);
     s.bindInt(7, static_cast<int>(c.state));
     if (s.step() != SQLITE_DONE) return impl_->fail(error, "cannot store chunk record");
+    impl_->touch();
     return true;
 }
 
@@ -737,6 +803,7 @@ bool MetadataStore::deleteSegments(std::int64_t nodeId, std::string* error) {
     Stmt s(impl_->db, "DELETE FROM segments WHERE node_id = ?");
     s.bindInt64(1, nodeId);
     if (s.step() != SQLITE_DONE) return impl_->fail(error, "cannot delete segments");
+    impl_->touch();
     return true;
 }
 
@@ -759,6 +826,39 @@ bool MetadataStore::rollbackTransaction(std::string* error) {
     std::lock_guard lock(impl_->mu);
     if (impl_->db == nullptr) return impl_->fail(error, "database is not open");
     return impl_->exec("ROLLBACK", error);
+}
+
+bool MetadataStore::runInTransaction(const std::function<bool()>& body, std::string* error) {
+    // The lock is held for the whole transaction: the mutex is recursive, so
+    // the body's own upsert calls re-enter on this thread while every other
+    // thread waits until the COMMIT/ROLLBACK. Without this, another worker's
+    // autocommit statement would be swept into this transaction and rolled
+    // back with it.
+    std::lock_guard lock(impl_->mu);
+    if (impl_->db == nullptr) return impl_->fail(error, "database is not open");
+    if (!impl_->exec("BEGIN IMMEDIATE", error)) return false;
+    bool commit = false;
+    try {
+        commit = body();
+    } catch (...) {
+        (void)impl_->exec("ROLLBACK", nullptr);
+        throw;
+    }
+    if (!commit) {
+        (void)impl_->exec("ROLLBACK", nullptr);
+        return false;
+    }
+    if (!impl_->exec("COMMIT", error)) {
+        (void)impl_->exec("ROLLBACK", nullptr);
+        return false;
+    }
+    impl_->touch();
+    return true;
+}
+
+std::uint64_t MetadataStore::mutationVersion() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->version;
 }
 
 // ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "nyxo/telegram/auth.h"
 
@@ -110,6 +111,16 @@ struct TransferProgress {
     std::int64_t total = 0;
 };
 
+// A document message in Saved Messages, as returned by the vault search.
+// Used to locate the encrypted index snapshot that belongs to this account.
+struct SavedDocument {
+    std::int64_t chatId = 0;
+    std::int64_t messageId = 0;
+    std::string caption;
+    RemoteFile file;
+    std::int64_t date = 0;  // unix seconds, from Telegram
+};
+
 // The only boundary between the storage engine and Telegram. Production code
 // uses TdlibClient (real TDLib); tests may substitute an in-memory double, and
 // nothing else in the codebase talks to Telegram directly.
@@ -148,8 +159,17 @@ public:
 
     // Uploads a local file to Saved Messages. Returns only after Telegram
     // confirms the message was sent; a pending upload is never reported as ok.
+    // A non-empty caption is attached to the message (the vault uses a
+    // searchable, non-secret tag there; file contents are always encrypted by
+    // the engine or vault before they reach this layer).
     virtual UploadResult uploadFile(const std::string& localPath, int priority,
-                                    const ProgressFn& onProgress) = 0;
+                                    const ProgressFn& onProgress,
+                                    std::string_view caption = {}) = 0;
+
+    // Lists document messages in Saved Messages whose caption starts with
+    // captionPrefix, newest first. Used by the vault to find its snapshots.
+    virtual std::vector<SavedDocument> findSavedDocuments(std::string_view captionPrefix,
+                                                           int limit) = 0;
 
     // Ensures the file prefix up to offset+limit is present in TDLib's local
     // cache. offset and limit must be multiples of 4096 (see chunker.h).

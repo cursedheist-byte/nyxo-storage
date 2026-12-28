@@ -34,46 +34,16 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
     private val secondary: Button = NyxoTheme.secondaryButton(activity, "Resend code")
     private val qrLink = NyxoTheme.label(activity, "", 12f, NyxoTheme.TEXT_SECONDARY)
 
-    private companion object {
-        /** Fast enough that a Telegram prompt feels immediate. */
-        const val POLL_MS = 700L
-    }
-
     /** Prompt currently rendered, so a tick never wipes what the user typed. */
     private var shownPrompt: String? = null
 
-    /**
-     * One polling loop, owned in exactly one place.
-     *
-     * The runnable only renders; render() decides whether the loop continues.
-     * Re-posting from both the runnable and from render() would add two
-     * callbacks per tick and double the poll rate on every pass, which would
-     * turn into a wakeup storm within seconds.
-     */
-    private val tick = object : Runnable {
-        override fun run() {
-            render()
-        }
-    }
-
-    private var polling = false
-
-    private fun startPolling() {
-        // A detached screen must never own the loop: render() is also called by
-        // MainActivity's ticker, so without this guard a screen that had already
-        // been popped could restart polling and keep rendering itself.
-        if (polling || !attached) return
-        polling = true
-        main.postDelayed(tick, POLL_MS)
-    }
-
-    /** True while this screen is the attached one; see onAttached/onDetached. */
-    private var attached = false
-
-    private fun stopPolling() {
-        polling = false
-        main.removeCallbacks(tick)
-    }
+    // Last values written to the widgets. MainActivity's one-second ticker calls
+    // refresh() for the visible screen; assigning the same text or visibility
+    // again would invalidate layout and wake the view hierarchy every tick.
+    private var shownTitle: String? = null
+    private var shownHint: String? = null
+    private var renderCount = 0
+    private var popped = false
 
     init {
         val ctx = activity
@@ -124,49 +94,59 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
         render()
     }
 
-    override fun onAttached() {
-        attached = true
-        startPolling()
-    }
-
-    override fun onDetached() {
-        attached = false
-        stopPolling()
-    }
-
     override fun refresh() = render()
 
+    private fun setTitle(text: String) {
+        if (shownTitle != text) {
+            shownTitle = text
+            title.text = text
+        }
+    }
+
+    private fun setHint(text: String) {
+        if (shownHint != text) {
+            shownHint = text
+            hint.text = text
+        }
+    }
+
+    /**
+     * Renders the current auth state. There is deliberately no separate poll
+     * loop here: MainActivity's one-second ticker already calls refresh() on the
+     * visible screen, and a second Handler loop only doubled JNI calls and
+     * re-assigned every view twice a second.
+     */
     private fun render() {
+        renderCount++
         if (!session.isRunning) {
-            title.text = "Connecting to Telegram…"
-            hint.text = session.lastError.ifEmpty { "Starting the storage engine." }
+            setTitle("Connecting to Telegram…")
+            setHint(session.lastError.ifEmpty { "Starting the storage engine." })
             hideForm()
-            startPolling()
             return
         }
 
         val state = session.authState()
         if (state == "ready") {
             // Signed in: this screen has nothing left to show, so hand control
-            // back to Home and stop polling.
-            stopPolling()
+            // back to Home. Guarded so two rapid ticks cannot pop Home as well.
+            if (popped) return
+            popped = true
             activity.pop()
             return
         }
         if (state == "error" || state == "closed") {
-            title.text = "Telegram is unavailable"
-            hint.text = session.lastError.ifEmpty {
+            setTitle("Telegram is unavailable")
+            setHint(session.lastError.ifEmpty {
                 "The connection could not be established. Try again in a moment."
-            }
+            })
             hideForm()
-            // Keep polling: TDLib may still reconnect and offer a new prompt,
+            // Keep rendering: TDLib may still reconnect and offer a new prompt,
             // and a frozen "unavailable" screen would be a dead end.
-            startPolling()
             return
         }
 
         val prompt = promptFor(state)
-        title.text = when (prompt) {
+        setTitle(when (prompt) {
             "phone" -> "Sign in"
             "code" -> "Login code"
             "password" -> "Two-step password"
@@ -175,8 +155,8 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
             "email_code" -> "Email code"
             "qr" -> "Confirm on another device"
             else -> "Connect Telegram"
-        }
-        hint.text = when (prompt) {
+        })
+        setHint(when (prompt) {
             "phone" -> "Enter your phone number in international format, for example +15551234567."
             "code" -> "Enter the code Telegram sent you."
             "password" -> "Enter your two-step verification password."
@@ -185,7 +165,7 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
             "email_code" -> "Enter the code Telegram emailed you."
             "qr" -> "Confirm this sign-in from your Telegram app on another device, then wait."
             else -> "Waiting for Telegram."
-        }
+        })
 
         // Re-label the form only when the prompt actually changes, so polling
         // never clears a half-typed phone number or code. The input type is set
@@ -218,43 +198,44 @@ class LoginScreen(activity: MainActivity, session: NyxoSession) :
             }
         }
 
-        val needsInput = prompt in setOf("phone", "code", "password", "email", "email_code", "registration")
-        field.visibility = if (needsInput) View.VISIBLE else View.GONE
-        primary.visibility = if (needsInput) View.VISIBLE else View.GONE
-        secondaryField.visibility =
-            if (prompt == "registration") View.VISIBLE else View.GONE
+        val needsInput = prompt == "phone" || prompt == "code" || prompt == "password" ||
+            prompt == "email" || prompt == "email_code" || prompt == "registration"
+        setVisible(field, needsInput)
+        setVisible(primary, needsInput)
+        setVisible(secondaryField, prompt == "registration")
 
-        primary.text = when (prompt) {
-            "registration" -> "Create account"
-            else -> "Continue"
-        }
-        secondary.visibility =
-            if (prompt == "code") View.VISIBLE else View.GONE
+        val primaryLabel = if (prompt == "registration") "Create account" else "Continue"
+        if (primary.text.toString() != primaryLabel) primary.text = primaryLabel
+        setVisible(secondary, prompt == "code")
 
-        qrLink.visibility = if (prompt == "qr") View.VISIBLE else View.GONE
+        setVisible(qrLink, prompt == "qr")
         if (prompt == "qr") {
-            qrLink.text = session.let { NyxoCore.nativeQrLink(it.nativeHandle) }
-                .ifEmpty { "Waiting for a login link…" }
-        } else {
+            // The link appears a moment after the prompt and can rotate; fetch
+            // it on the first render and then every third tick instead of on
+            // every tick.
+            if (renderCount == 1 || renderCount % 3 == 0) {
+                val link = NyxoCore.nativeQrLink(session.nativeHandle)
+                    .ifEmpty { "Waiting for a login link…" }
+                if (qrLink.text.toString() != link) qrLink.text = link
+            }
+        } else if (qrLink.text.isNotEmpty()) {
             qrLink.text = ""
         }
+    }
 
-        // Re-arm only while this screen still owns the loop. MainActivity's
-        // one-second ticker also calls refresh() -> render() on whichever screen
-        // is on top, so posting unconditionally here would re-arm a loop that
-        // stopPolling() had just cancelled - once per ticker tick, forever, even
-        // after the user signed in and this screen was detached.
-        if (polling) main.postDelayed(tick, POLL_MS)
+    private fun setVisible(view: View, visible: Boolean) {
+        val want = if (visible) View.VISIBLE else View.GONE
+        if (view.visibility != want) view.visibility = want
     }
 
     /** Hides every control that only makes sense for a specific prompt. */
     private fun hideForm() {
-        field.visibility = View.GONE
-        primary.visibility = View.GONE
-        secondary.visibility = View.GONE
-        secondaryField.visibility = View.GONE
-        qrLink.visibility = View.GONE
-        error.visibility = View.GONE
+        setVisible(field, false)
+        setVisible(primary, false)
+        setVisible(secondary, false)
+        setVisible(secondaryField, false)
+        setVisible(qrLink, false)
+        setVisible(error, false)
     }
 
     /** Maps the backend's AuthState string to a form; see nyxo/telegram/auth.h. */

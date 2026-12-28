@@ -257,6 +257,13 @@ private:
     std::uint64_t cacheHits_ = 0;
     std::uint64_t cacheMisses_ = 0;
     std::size_t cacheCapacity_ = 0;
+
+    // Cached store aggregates keyed by MetadataStore::mutationVersion().
+    mutable std::mutex statsMu_;
+    mutable std::uint64_t statsVersion_ = 0;
+    mutable bool statsValid_ = false;
+    mutable std::uint64_t cachedPendingBytes_ = 0;
+    mutable std::uint64_t cachedSyncedBytes_ = 0;
 };
 
 }  // namespace nyxo::storage

@@ -9,7 +9,10 @@
 #include <QMainWindow>
 #include <QStringList>
 #include <QTimer>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <thread>
 
 class QLabel;
 class QPushButton;
@@ -19,6 +22,7 @@ class QSpinBox;
 class QComboBox;
 class QProgressBar;
 class QCheckBox;
+class QLineEdit;
 class QSystemTrayIcon;
 class QMenu;
 
@@ -50,6 +54,10 @@ private slots:
     void onRetryFailed();
     void onTrayActivated(int reason);
     void onQuitRequested();
+    void onVaultPassphraseSet();
+    void onVaultPassphraseClear();
+    void onVaultBackupNow();
+    void onVaultRestore();
 
 private:
     void buildDashboardPage(QTabWidget* tabs);
@@ -57,6 +65,9 @@ private:
     void buildSettingsPage(QTabWidget* tabs);
     void applySettingsToEngine();
     void updateBadge(QLabel* label, const QString& text, bool ok);
+    void applyVaultPassphraseField();
+    void startVaultBackup(bool automatic);
+    void updateVaultControls(bool passphraseSet, bool canTransfer);
 
 public:
     // Walks every tab and reports widgets whose text does not fit in the space
@@ -97,6 +108,26 @@ private:
     QCheckBox* autoMountCheck = nullptr;
     QLabel* dataRootLabel = nullptr;
     QLabel* failedLabel = nullptr;
+
+    // ---- vault (Settings) ----
+    QLineEdit* vaultPassphraseEdit = nullptr;
+    QLabel* vaultStateLabel = nullptr;
+    QLabel* vaultStatusLabel = nullptr;
+    QPushButton* vaultPassphraseSetButton = nullptr;
+    QPushButton* vaultPassphraseClearButton = nullptr;
+    QPushButton* vaultBackupButton = nullptr;
+    QPushButton* vaultRestoreButton = nullptr;
+    QCheckBox* vaultAutoCheck = nullptr;
+    std::thread vaultWorker_;
+    bool vaultBusy_ = false;
+    std::uint64_t lastSeenMetadataVersion_ = 0;
+    std::uint64_t lastAutoBackupAttemptVersion_ = 0;
+    int metadataStableTicks_ = 0;
+
+    // Signatures of the last rows drawn in the two tables, so the 1 s poll
+    // does not destroy and recreate identical cells.
+    std::string lastActivitySig_;
+    std::string lastTransfersSig_;
 
     QTimer pollTimer_;
     // Closing the window hides it and keeps the drive mounted; this tray icon is

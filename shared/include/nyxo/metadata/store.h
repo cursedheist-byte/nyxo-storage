@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -115,9 +116,15 @@ public:
     std::optional<Node> child(std::int64_t parentId, std::string_view name) const;
     std::vector<Node> children(std::int64_t parentId) const;
     std::vector<Node> nodesInState(SyncState state) const;
+    // Every node including the root, ordered by id. Used to build the
+    // encrypted cross-device index snapshot.
+    std::vector<Node> allNodes() const;
 
     // Returns the new id, or 0 on failure (see error).
     std::int64_t insertNode(const Node& node, std::string* error);
+    // Inserts a node keeping an explicit id (used when restoring a snapshot
+    // exported by another device). The parent must already exist.
+    std::int64_t insertNodeWithId(const Node& node, std::string* error);
     bool updateNode(const Node& node, std::string* error);
     bool renameNode(std::int64_t id, std::int64_t newParentId, std::string_view newName,
                     std::string* error);
@@ -143,10 +150,19 @@ public:
     bool beginTransaction(std::string* error);
     bool commitTransaction(std::string* error);
     bool rollbackTransaction(std::string* error);
+    // Runs body() inside one transaction while holding the store lock, so no
+    // other thread can slip a statement between BEGIN and COMMIT. body returns
+    // true to commit; false rolls the whole batch back. *error is only set for
+    // transaction-level failures, the body reports its own errors.
+    bool runInTransaction(const std::function<bool()>& body, std::string* error);
 
     // ---- accounting ------------------------------------------------------
     std::uint64_t syncedBytes() const;   // sum of sizes in Synced state
     std::uint64_t pendingBytes() const;  // sum of sizes not yet Synced (files)
+    // Bumped after every committed mutation, so callers can cache derived
+    // aggregates (like the two SUMs above) and only recompute when the data
+    // actually changed instead of on every UI poll.
+    std::uint64_t mutationVersion() const;
 
     // True when name is legal for a Windows path component.
     static bool isValidName(std::string_view name);

@@ -92,11 +92,14 @@ class BrowserScreen(
      * folder while a file uploads in the background. So the list is repainted
      * only when a row's visible content actually changed.
      */
-    private var renderedRows: List<String>? = null
+    private var renderedRows: List<NyxoCore.Entry>? = null
 
     override fun refresh() {
         if (!session.isRunning) {
-            if (renderedRows != null || emptyLine.text != "The storage engine is not running.") {
+            if (renderedRows != null ||
+                emptyLine.text != "The storage engine is not running." ||
+                emptyLine.visibility != View.VISIBLE
+            ) {
                 renderedRows = null
                 list.removeAllViews()
                 emptyLine.text = "The storage engine is not running."
@@ -105,17 +108,21 @@ class BrowserScreen(
             return
         }
 
+        // NyxoCore.Entry is a data class, so comparing the sorted list compares
+        // every visible field without building per-row signature strings each
+        // tick the way the old List<String> comparison did.
         val entries = NyxoCore.listDirectory(session.nativeHandle, directoryId)
             .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
-        val signature = entries.map {
-            "${it.id}|${it.name}|${it.isDirectory}|${it.size}|${it.state}"
-        }
-        if (signature == renderedRows) return
-        renderedRows = signature
+        if (entries == renderedRows) return
+        renderedRows = entries
 
         list.removeAllViews()
-        emptyLine.visibility = if (entries.isEmpty()) View.VISIBLE else View.GONE
-        if (entries.isEmpty()) emptyLine.text = "This folder is empty."
+        if (entries.isEmpty()) {
+            emptyLine.text = "This folder is empty."
+            emptyLine.visibility = View.VISIBLE
+        } else {
+            emptyLine.visibility = View.GONE
+        }
 
         for (entry in entries) {
             list.addView(row(entry))

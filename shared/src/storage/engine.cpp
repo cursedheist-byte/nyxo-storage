@@ -283,7 +283,10 @@ bool StorageEngine::write(std::int64_t nodeId, std::uint64_t offset,
     entry->part.seekp(static_cast<std::streamoff>(offset));
     entry->part.write(reinterpret_cast<const char*>(data.data()),
                       static_cast<std::streamsize>(data.size()));
-    entry->part.flush();
+    // No flush() per write: a streamed copy issues hundreds of 4 MiB writes and
+    // each flush is a synchronous syscall. Readers go through the same
+    // fstream and seekg (which flushes the output buffer), and seal() closes
+    // the handle before re-reading the file, so buffered bytes are never lost.
     if (!entry->part) {
         setError(error, "staging write failed");
         return false;
@@ -292,11 +295,21 @@ bool StorageEngine::write(std::int64_t nodeId, std::uint64_t offset,
     // Only an explicit SetFileSize may shrink a file. A write always extends to
     // at least the end of the bytes it carries; it never truncates the tail.
     const std::uint64_t newSize = std::max<std::uint64_t>(node->size, offset + data.size());
+    const bool sizeChanged = newSize != node->size;
+    const bool stateChanged = node->sync != SyncState::LocalPending || !node->hash.empty();
     node->size = newSize;
     node->sync = SyncState::LocalPending;
     node->hash.clear();
     node->modifiedAt = nowMs();
-    if (!store_.updateNode(*node, error)) return false;
+    // SQLite runs with synchronous=FULL, so every updateNode commit is a real
+    // disk flush. Overwriting an already-pending range at the same size (which
+    // is what a streamed copy or an editor saving in place does for most
+    // chunks) changes nothing the database needs to know yet; the row is
+    // written when the size changes, a sealed file becomes pending again, or
+    // seal() runs. The in-memory size stays authoritative for reads below.
+    if (sizeChanged || stateChanged) {
+        if (!store_.updateNode(*node, error)) return false;
+    }
     return true;
 }
 
@@ -760,16 +773,25 @@ bool StorageEngine::seal(std::int64_t nodeId, std::string* error) {
         seg.uploadedBytes = 0;
         seg.sha256 = segHash.finishHex();
         seg.stagingPath = segFile.string();
+        // One transaction per segment: with synchronous=FULL every autocommit
+        // of a block row would flush the journal, so a 1.9 GB segment with
+        // 475 blocks used to cost 475 fsyncs at close time on Android. The
+        // rows are still durable before any upload job is queued; the commit
+        // is simply batched. runInTransaction keeps the store lock for the
+        // whole batch so another worker's write cannot land inside it.
         std::string segError;
-        if (!store_.upsertSegment(seg, &segError)) {
-            setError(error, segError);
+        const bool stored = store_.runInTransaction(
+            [&] {
+                if (!store_.upsertSegment(seg, &segError)) return false;
+                for (const auto& chunk : chunks) {
+                    if (!store_.upsertChunk(chunk, &segError)) return false;
+                }
+                return true;
+            },
+            &segError);
+        if (!stored) {
+            setError(error, segError.empty() ? "cannot record segment metadata" : segError);
             return false;
-        }
-        for (const auto& chunk : chunks) {
-            if (!store_.upsertChunk(chunk, &segError)) {
-                setError(error, segError);
-                return false;
-            }
         }
 
         fileOffset += segLength;
@@ -938,14 +960,16 @@ bool StorageEngine::fetchBlock(const metadata::Segment& seg, const metadata::Chu
     std::string raw;
     raw.resize(envelopeSize);
 
+    // Blocks are written consecutively from the start of the segment, so a
+    // block's envelope offset is its plaintext offset within the segment plus
+    // one envelope overhead per earlier block. The old code loaded every chunk
+    // row of the segment and summed them for each block read: O(blocks²) rows
+    // on a large file. Both the remote and staged layouts are identical.
+    const std::uint64_t envelopeOffset =
+        (chunk.fileOffset >= seg.fileOffset ? chunk.fileOffset - seg.fileOffset : 0) +
+        static_cast<std::uint64_t>(chunk.blockIndex) * kBlockEnvelopeOverhead;
+
     if (seg.state == SegmentState::Confirmed && !seg.remoteFileId.empty()) {
-        // Envelope offsets inside the remote object: every block before this one
-        // occupies its own plaintext length plus the envelope overhead.
-        std::uint64_t envelopeOffset = 0;
-        for (const auto& c : store_.chunks(chunk.nodeId, chunk.segmentIndex)) {
-            if (c.blockIndex >= chunk.blockIndex) break;
-            envelopeOffset += static_cast<std::uint64_t>(c.length) + kBlockEnvelopeOverhead;
-        }
         std::string readError;
         if (!backend_.readFile(seg.remoteFileId, static_cast<std::int64_t>(envelopeOffset),
                                static_cast<std::int64_t>(envelopeSize), raw, &readError)) {
@@ -955,11 +979,6 @@ bool StorageEngine::fetchBlock(const metadata::Segment& seg, const metadata::Chu
             return false;
         }
     } else {
-        std::uint64_t envelopeOffset = 0;
-        for (const auto& c : store_.chunks(chunk.nodeId, chunk.segmentIndex)) {
-            if (c.blockIndex >= chunk.blockIndex) break;
-            envelopeOffset += static_cast<std::uint64_t>(c.length) + kBlockEnvelopeOverhead;
-        }
         std::ifstream in(seg.stagingPath, std::ios::binary);
         if (!in) {
             result->ok = false;
@@ -1022,11 +1041,13 @@ bool StorageEngine::readRemoteRange(const metadata::Node& node, const metadata::
     std::uint64_t envelopeEnd = 0;
     for (const auto& c : store_.chunks(seg.nodeId, seg.index)) {
         const std::uint64_t chunkEnd = c.fileOffset + c.length;
-        if (chunkEnd <= filePos) {
-            envelopeEnd += static_cast<std::uint64_t>(c.length) + kBlockEnvelopeOverhead;
-            continue;
-        }
-        envelopeEnd += static_cast<std::uint64_t>(c.length) + kBlockEnvelopeOverhead;
+        if (chunkEnd <= filePos) continue;
+        // Same contiguous layout as fetchBlock: plaintext end within the
+        // segment plus the envelope overhead of every block up to this one.
+        const std::uint64_t chunkEndInSegment =
+            chunkEnd >= seg.fileOffset ? chunkEnd - seg.fileOffset : chunkEnd;
+        envelopeEnd = chunkEndInSegment +
+                      static_cast<std::uint64_t>(c.blockIndex + 1) * kBlockEnvelopeOverhead;
         if (chunkEnd >= wantEnd) break;
     }
     if (envelopeEnd > 0) {
@@ -1453,48 +1474,92 @@ bool StorageEngine::remove(std::int64_t nodeId, std::vector<std::string>* warnin
         setError(error, "no such file");
         return false;
     }
+    if (nodeId == metadata::kRootId) {
+        setError(error, "the root directory cannot be removed");
+        return false;
+    }
 
-    // Best effort: a remote deletion failure is reported, never hidden, but it
-    // must not leave the local namespace inconsistent.
-    for (const auto& seg : store_.segments(nodeId)) {
-        if (seg.state == SegmentState::Confirmed && seg.remoteMessageId != 0) {
-            std::string remoteError;
-            if (!backend_.deleteRemote(seg.remoteChatId, seg.remoteMessageId, &remoteError) &&
-                warnings) {
-                warnings->push_back(
-                    std::format("segment {}: {}",
-                                seg.index,
-                                remoteError.empty() ? "remote deletion failed" : remoteError));
-            }
+    // Removing a directory removes its whole subtree. SQLite's foreign-key
+    // cascade deletes the children's rows, but their remote Telegram messages,
+    // staged segment files and cached blocks would be left behind as orphans
+    // on the server and on disk unless the subtree is walked first.
+    std::vector<std::int64_t> ids;
+    {
+        std::vector<std::int64_t> pending{nodeId};
+        while (!pending.empty()) {
+            const std::int64_t id = pending.back();
+            pending.pop_back();
+            ids.push_back(id);
+            for (const auto& child : store_.children(id)) pending.push_back(child.id);
         }
-        if (!seg.stagingPath.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(seg.stagingPath, ec);
+    }
+
+    std::vector<std::string> remoteFileIds;
+    for (const std::int64_t id : ids) {
+        // Best effort: a remote deletion failure is reported, never hidden, but
+        // it must not leave the local namespace inconsistent.
+        for (const auto& seg : store_.segments(id)) {
+            if (!seg.remoteFileId.empty()) remoteFileIds.push_back(seg.remoteFileId);
+            if (seg.state == SegmentState::Confirmed && seg.remoteMessageId != 0) {
+                std::string remoteError;
+                if (!backend_.deleteRemote(seg.remoteChatId, seg.remoteMessageId, &remoteError) &&
+                    warnings) {
+                    warnings->push_back(
+                        std::format("segment {}: {}",
+                                    seg.index,
+                                    remoteError.empty() ? "remote deletion failed" : remoteError));
+                }
+            }
+            if (!seg.stagingPath.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(seg.stagingPath, ec);
+            }
         }
     }
 
     {
         std::lock_guard lock(mu_);
         for (auto it = queue_.begin(); it != queue_.end();) {
-            it = (it->nodeId == nodeId) ? queue_.erase(it) : std::next(it);
+            const bool drop = std::find(ids.begin(), ids.end(), it->nodeId) != ids.end();
+            it = drop ? queue_.erase(it) : std::next(it);
         }
     }
 
-    std::error_code ec;
-    std::filesystem::remove(partPath(nodeId), ec);
-    std::filesystem::remove(segmentPath(nodeId, 0), ec);
+    // Delete every staging artefact of the subtree: part files and every
+    // node-<id>.seg<N>, including stale segment files whose row is already
+    // gone. The dot after the id keeps "node-1." from matching "node-10.",
+    // and a single directory pass avoids probing segment indices that never
+    // existed.
+    {
+        std::vector<std::string> prefixes;
+        prefixes.reserve(ids.size());
+        for (const std::int64_t id : ids) prefixes.push_back("node-" + std::to_string(id) + ".");
+        std::error_code ec;
+        for (const auto& item : std::filesystem::directory_iterator(config_.stagingDir, ec)) {
+            const std::string name = item.path().filename().string();
+            for (const auto& prefix : prefixes) {
+                if (name.rfind(prefix, 0) == 0) {
+                    std::error_code rmEc;
+                    std::filesystem::remove(item.path(), rmEc);
+                    break;
+                }
+            }
+        }
+    }
 
     if (!store_.deleteNodeTree(nodeId, error)) return false;
 
-    std::shared_ptr<Entry> entry;
+    std::vector<std::shared_ptr<Entry>> entries;
     {
         std::lock_guard lock(mu_);
-        if (const auto it = entries_.find(nodeId); it != entries_.end()) {
-            entry = it->second;
-            entries_.erase(it);
+        for (const std::int64_t id : ids) {
+            if (const auto it = entries_.find(id); it != entries_.end()) {
+                entries.push_back(it->second);
+                entries_.erase(it);
+            }
         }
     }
-    if (entry) {
+    for (const auto& entry : entries) {
         std::lock_guard lock(entry->mu);
         if (entry->partOpen) {
             entry->part.close();
@@ -1502,19 +1567,23 @@ bool StorageEngine::remove(std::int64_t nodeId, std::vector<std::string>* warnin
         }
     }
 
-    // Drop any cached blocks that belonged to the removed node.
-    const std::string prefix = std::to_string(nodeId) + ':';
+    // Drop any cached blocks that belonged to the removed nodes, and the
+    // downloaded-prefix notes for their remote files.
     {
         std::lock_guard lock(cacheMu_);
-        for (auto it = cache_.begin(); it != cache_.end();) {
-            if (it->first.rfind(prefix, 0) == 0) {
-                cacheBytes_ -= it->second.data->size();
-                lru_.erase(it->second.lru);
-                it = cache_.erase(it);
-            } else {
-                ++it;
+        for (const std::int64_t id : ids) {
+            const std::string prefix = std::to_string(id) + ':';
+            for (auto it = cache_.begin(); it != cache_.end();) {
+                if (it->first.rfind(prefix, 0) == 0) {
+                    cacheBytes_ -= it->second.data->size();
+                    lru_.erase(it->second.lru);
+                    it = cache_.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
+        for (const auto& remoteId : remoteFileIds) knownPrefix_.erase(remoteId);
     }
     notifySync();
     return true;
@@ -1531,8 +1600,21 @@ void StorageEngine::setProgressCallback(
 
 EngineStats StorageEngine::stats() const {
     EngineStats out;
-    out.pendingBytes = store_.pendingBytes();
-    out.syncedBytes = store_.syncedBytes();
+    {
+        // pendingBytes/syncedBytes are two full-table SUMs. The UI polls stats
+        // every second on both platforms; recompute them only after the store
+        // actually changed, so an idle screen costs no SQLite work.
+        std::lock_guard lock(statsMu_);
+        const std::uint64_t version = store_.mutationVersion();
+        if (version != statsVersion_ || !statsValid_) {
+            cachedPendingBytes_ = store_.pendingBytes();
+            cachedSyncedBytes_ = store_.syncedBytes();
+            statsVersion_ = version;
+            statsValid_ = true;
+        }
+        out.pendingBytes = cachedPendingBytes_;
+        out.syncedBytes = cachedSyncedBytes_;
+    }
     {
         std::lock_guard lock(mu_);
         out.queuedSegments = queue_.size();

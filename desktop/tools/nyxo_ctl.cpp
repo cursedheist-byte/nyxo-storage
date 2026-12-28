@@ -45,6 +45,7 @@
 #include <thread>
 #include <vector>
 
+#include "nyxo/app/account_scope.h"
 #include "nyxo/app/settings.h"
 #include "nyxo/env.h"
 #include "nyxo/filesystem/winfsp_fs.h"
@@ -53,6 +54,7 @@
 #include "nyxo/security/keystore.h"
 #include "nyxo/storage/engine.h"
 #include "nyxo/telegram/tdlib_client.h"
+#include "nyxo/vault/vault.h"
 #include "nyxo/version.h"
 
 using namespace nyxo;
@@ -81,13 +83,17 @@ struct Paths {
     std::filesystem::path stagingDir;
 };
 
-Paths makePaths() {
+Paths pathsFromAccount(const app::AccountPaths& ap) {
     Paths p;
-    p.root = std::filesystem::path(TdlibClient::defaultDataRoot());
-    p.keyFile = p.root / "keys" / "master.key";
-    p.dbFile = p.root / "meta" / "nyxo.db";
-    p.stagingDir = p.root / "staging";
+    p.root = ap.root;
+    p.keyFile = ap.keyFile;
+    p.dbFile = ap.dbFile;
+    p.stagingDir = ap.stagingDir;
     return p;
+}
+
+Paths makePaths() {
+    return pathsFromAccount(app::offlineScopePaths(std::filesystem::path(TdlibClient::defaultDataRoot())));
 }
 
 std::string readLine(const char* prompt) {
@@ -211,8 +217,12 @@ std::int64_t ensureDirectories(StorageEngine& engine, MetadataStore& store,
 }
 
 struct Runtime {
+    std::filesystem::path root;
     Paths paths;
     MasterKey key;
+    MasterKey tdlibKey;
+    bool tdlibKeyLoaded = false;
+    std::uint64_t accountId = 0;  // Telegram user id once authorized
     MetadataStore store;
     TdlibClient client;
     std::unique_ptr<StorageEngine> engine;
@@ -221,7 +231,10 @@ struct Runtime {
     bool storeOpen = false;
     bool backendStarted = false;
 
-    Runtime() : paths(makePaths()) {}
+    Runtime() {
+        root = std::filesystem::path(TdlibClient::defaultDataRoot());
+        paths = pathsFromAccount(app::offlineScopePaths(root));
+    }
     ~Runtime() { shutdown(); }
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
@@ -240,6 +253,7 @@ struct Runtime {
             storeOpen = false;
         }
         key.wipe();
+        tdlibKey.wipe();
     }
 };
 
@@ -293,7 +307,11 @@ bool startTelegram(Runtime& rt, std::string* error) {
         }
         return false;
     }
-    const auto tdlib = rt.paths.root / "tdlib";
+    if (!rt.tdlibKeyLoaded) {
+        if (!app::loadOrCreateTdlibKey(rt.root, rt.tdlibKey, error)) return false;
+        rt.tdlibKeyLoaded = true;
+    }
+    const auto tdlib = rt.root / "tdlib";
     std::error_code ec;
     std::filesystem::create_directories(tdlib / "db", ec);
     std::filesystem::create_directories(tdlib / "files", ec);
@@ -301,16 +319,45 @@ bool startTelegram(Runtime& rt, std::string* error) {
     cfg.filesDirectory = (tdlib / "files").string();
     cfg.logFile = (tdlib / "tdlib.log").string();
     cfg.logVerbosity = 1;
-    cfg.databaseEncryptionKey = deriveTdlibDatabaseKey(rt.key);
+    cfg.databaseEncryptionKey = deriveTdlibDatabaseKey(rt.tdlibKey);
     if (!rt.client.start(cfg, error)) return false;
     rt.backendStarted = true;
+    return true;
+}
+
+// Records the signed-in account and points rt.paths at that account's local
+// data scope (legacy locations for the primary account, accounts/<id> for any
+// additional account).
+bool applyAuthorizedScope(Runtime& rt, std::string* error) {
+    AccountInfo acc = rt.client.account();
+    for (int i = 0; acc.userId == 0 && i < 100; ++i) {
+        std::this_thread::sleep_for(100ms);
+        acc = rt.client.account();
+    }
+    if (acc.userId <= 0) {
+        if (error) *error = "Telegram did not report the signed-in account id";
+        return false;
+    }
+    rt.accountId = static_cast<std::uint64_t>(acc.userId);
+    if (app::primaryAccountId(rt.root) == 0) {
+        if (!app::bindPrimaryAccount(rt.root, rt.accountId, error)) return false;
+    }
+    if (!app::setActiveAccount(rt.root, rt.accountId, error)) return false;
+    rt.paths = pathsFromAccount(app::pathsForAccount(rt.root, rt.accountId));
     return true;
 }
 
 // Interactive authorization: phone -> login code from Telegram -> 2FA password.
 // Returns true only when the account is authorized.
 bool ensureAuthorized(Runtime& rt) {
-    if (rt.client.authState() == AuthState::Ready) return true;
+    if (rt.client.authState() == AuthState::Ready) {
+        std::string scopeError;
+        if (!applyAuthorizedScope(rt, &scopeError)) {
+            std::cout << "ACCOUNT ERROR: " << scopeError << std::endl;
+            return false;
+        }
+        return true;
+    }
     std::cout << "Telegram authorization required." << std::endl;
     const auto deadline = std::chrono::steady_clock::now() + 15min;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -360,6 +407,11 @@ bool ensureAuthorized(Runtime& rt) {
                 }
                 std::cout << "Authorized as \"" << acc.displayName << "\" (user " << acc.userId << ")"
                           << std::endl;
+                std::string scopeError;
+                if (!applyAuthorizedScope(rt, &scopeError)) {
+                    std::cout << "ACCOUNT ERROR: " << scopeError << std::endl;
+                    return false;
+                }
                 return true;
             }
             case AuthState::Error:
@@ -383,6 +435,17 @@ bool ensureAuthorized(Runtime& rt) {
 // storage engine, authorizing the owner interactively when necessary.
 bool bringUp(Runtime& rt, bool allowCreateKey, int* exitCode) {
     std::string error;
+    // Telegram comes first now: the signed-in account decides which local data
+    // scope (key, metadata database, staging) this session opens.
+    if (!startTelegram(rt, &error)) {
+        std::cout << "TELEGRAM ERROR: " << error << std::endl;
+        if (exitCode) *exitCode = 1;
+        return false;
+    }
+    if (!ensureAuthorized(rt)) {
+        if (exitCode) *exitCode = 3;
+        return false;
+    }
     if (allowCreateKey ? !loadOrCreateKey(rt, &error) : !loadKeyIfPresent(rt, &error)) {
         std::cout << "KEY ERROR: " << error << std::endl;
         if (exitCode) *exitCode = 1;
@@ -391,15 +454,6 @@ bool bringUp(Runtime& rt, bool allowCreateKey, int* exitCode) {
     if (!openStore(rt, &error)) {
         std::cout << "METADATA ERROR: " << error << std::endl;
         if (exitCode) *exitCode = 1;
-        return false;
-    }
-    if (!startTelegram(rt, &error)) {
-        std::cout << "TELEGRAM ERROR: " << error << std::endl;
-        if (exitCode) *exitCode = 1;
-        return false;
-    }
-    if (!ensureAuthorized(rt)) {
-        if (exitCode) *exitCode = 3;
         return false;
     }
     EngineConfig cfg;
@@ -431,6 +485,8 @@ void printUsage() {
               << "  " << g_prog << " check\n"
               << "  " << g_prog << " recovery-create <output-file>\n"
               << "  " << g_prog << " recovery-restore <input-file>\n"
+              << "  " << g_prog << " vault-save\n"
+              << "  " << g_prog << " vault-restore\n"
               << "  " << g_prog << " --version\n\n"
               << "Remote paths are relative to the drive root (e.g. docs/report.pdf).\n"
               << "Files are AES-256-GCM encrypted locally before upload. A file is reported\n"
@@ -440,12 +496,12 @@ void printUsage() {
 }
 
 int cmdStatus() {
-    const Paths paths = makePaths();
+    Runtime rt;
+    const Paths paths = rt.paths;
     std::cout << "NYXO STORAGE " << versionString() << "\n"
               << "Data root: " << paths.root.string() << "\n";
 
     std::string error;
-    Runtime rt;
     const bool haveKey = loadKeyIfPresent(rt, &error);
     if (haveKey) {
         std::cout << "Master key: present (" << keyFingerprint(rt.key) << "), file "
@@ -485,20 +541,10 @@ int cmdStatus() {
         return 0;
     }
 
-    BackendConfig cfg;
-    cfg.credentials.apiId = apiId;
-    cfg.credentials.apiHash = apiHash;
-    const auto tdlib = paths.root / "tdlib";
-    cfg.databaseDirectory = (tdlib / "db").string();
-    cfg.filesDirectory = (tdlib / "files").string();
-    cfg.logFile = (tdlib / "tdlib.log").string();
-    cfg.logVerbosity = 1;
-    if (haveKey) cfg.databaseEncryptionKey = deriveTdlibDatabaseKey(rt.key);
-    if (!rt.client.start(cfg, &error)) {
+    if (!startTelegram(rt, &error)) {
         std::cout << "Telegram: start failed: " << error << "\n";
         return 1;
     }
-    rt.backendStarted = true;
     // Give TDLib a few seconds to report its persisted state.
     const auto deadline = std::chrono::steady_clock::now() + 8s;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -1108,6 +1154,122 @@ int cmdDriveInfo() {
     return haveDriver ? 0 : 1;
 }
 
+void wipeSecret(std::string& secret) {
+    if (!secret.empty()) SecureZeroMemory(secret.data(), secret.size());
+    secret.clear();
+}
+
+int cmdVaultSave() {
+    Runtime rt;
+    std::string error;
+    int exitCode = 0;
+    if (!bringUp(rt, true, &exitCode)) return exitCode ? exitCode : 1;
+    std::string pass = readSecret("New vault passphrase (hidden, at least 8 characters): ");
+    if (pass.size() < 8) {
+        wipeSecret(pass);
+        std::cout << "ERROR: the vault passphrase must have at least 8 characters" << std::endl;
+        return 2;
+    }
+    std::string confirm = readSecret("Repeat vault passphrase (hidden): ");
+    if (pass != confirm) {
+        wipeSecret(pass);
+        wipeSecret(confirm);
+        std::cout << "ERROR: the passphrases do not match" << std::endl;
+        return 2;
+    }
+    wipeSecret(confirm);
+    const auto result = vault::backupToTelegram(rt.client, rt.store, rt.key, rt.accountId, pass,
+                                                rt.root / "vault-tmp");
+    wipeSecret(pass);
+    if (!result.ok) {
+        std::cout << "ERROR: " << (result.error.empty() ? "vault backup failed" : result.error)
+                  << std::endl;
+        return 1;
+    }
+    std::cout << "Vault backup saved to Telegram Saved Messages\n"
+              << "  items: " << result.nodes << "\n"
+              << "  message: chat " << result.chatId << ", message " << result.messageId << "\n"
+              << "  older snapshots removed: " << result.deletedOld << "\n";
+    for (const auto& warning : result.warnings) std::cout << "  warning: " << warning << "\n";
+    return 0;
+}
+
+int cmdVaultRestore() {
+    Runtime rt;
+    std::string error;
+    int exitCode = 0;
+    if (!bringUp(rt, true, &exitCode)) return exitCode ? exitCode : 1;
+    std::string pass = readSecret("Vault passphrase (hidden): ");
+    if (pass.empty()) {
+        std::cout << "ERROR: no passphrase entered" << std::endl;
+        return 2;
+    }
+    auto opened = vault::openLatestVault(rt.client, rt.accountId, pass);
+    wipeSecret(pass);
+    if (!opened.found) {
+        std::cout << "ERROR: "
+                  << (opened.error.empty()
+                          ? "no vault backup was found in Saved Messages for this account"
+                          : opened.error)
+                  << std::endl;
+        return 1;
+    }
+    if (!opened.ok) {
+        std::cout << "ERROR: " << (opened.error.empty() ? "could not open the vault backup"
+                                                        : opened.error)
+                  << std::endl;
+        return 1;
+    }
+    const bool keyDiffers = opened.key.bytes != rt.key.bytes;
+    if (keyDiffers && rt.store.allNodes().size() > 1) {
+        opened.key.wipe();
+        wipeSecret(opened.snapshotJson);
+        std::cout << "ERROR: this device already has local files for this account encrypted with "
+                     "a different key; restore on a fresh install instead"
+                  << std::endl;
+        return 1;
+    }
+    if (keyDiffers) {
+        std::string saveError;
+        if (!saveKeyFile(rt.paths.keyFile, opened.key, &saveError)) {
+            opened.key.wipe();
+            wipeSecret(opened.snapshotJson);
+            std::cout << "ERROR: could not save the restored master key: " << saveError
+                      << std::endl;
+            return 1;
+        }
+        if (rt.engine) {
+            rt.engine->stop();
+            rt.engine.reset();
+        }
+        rt.key.wipe();
+        rt.key = opened.key;
+        EngineConfig cfg;
+        cfg.stagingDir = rt.paths.stagingDir;
+        cfg.key = rt.key;
+        rt.engine = std::make_unique<StorageEngine>(rt.store, rt.client);
+        if (!rt.engine->start(cfg, &error)) {
+            std::cout << "ENGINE ERROR after key adoption: " << error << std::endl;
+            rt.engine.reset();
+        }
+    }
+    opened.key.wipe();
+    std::size_t restored = 0;
+    bool hadLocalNodes = false;
+    std::vector<std::string> warnings;
+    const bool ok = vault::restoreSnapshotJson(rt.store, opened.snapshotJson, rt.accountId,
+                                               &restored, &hadLocalNodes, &warnings, &error);
+    wipeSecret(opened.snapshotJson);
+    if (!ok) {
+        std::cout << "ERROR: " << (error.empty() ? "vault restore failed" : error) << std::endl;
+        return 1;
+    }
+    std::cout << "Vault restored from Telegram\n"
+              << "  items restored: " << restored << "\n";
+    for (const auto& warning : warnings) std::cout << "  warning: " << warning << "\n";
+    return 0;
+}
+
 }  // namespace
 
 // Single-binary integration: nyxo.exe dispatches here (see src/app/main.cpp).
@@ -1143,6 +1305,8 @@ int runCtl(int argc, char** argv) {
         return 0;
     }
     if (cmd == "status") return cmdStatus();
+    if (cmd == "vault-save") return cmdVaultSave();
+    if (cmd == "vault-restore") return cmdVaultRestore();
     if (cmd == "ls") return cmdLs(args.size() > 1 ? args[1] : "");
     if (cmd == "check") return cmdCheck();
     if (cmd == "mount") return cmdMount(args.size() > 1 ? args[1] : "");

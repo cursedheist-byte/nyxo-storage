@@ -26,6 +26,7 @@
 #include "nyxo/metadata/store.h"
 #include "nyxo/security/hash.h"
 #include "nyxo/storage/engine.h"
+#include "nyxo/vault/vault.h"
 
 using namespace nyxo::metadata;
 using namespace nyxo::storage;
@@ -80,7 +81,10 @@ public:
     std::string qrLink() const override { return {}; }
     void logOut() override {}
 
-    UploadResult uploadFile(const std::string& localPath, int, const ProgressFn& onProgress) override {
+    std::map<std::int64_t, std::string> captions;
+
+    UploadResult uploadFile(const std::string& localPath, int, const ProgressFn& onProgress,
+                            std::string_view caption = {}) override {
         ++uploadCalls;
         UploadResult r;
         {
@@ -124,7 +128,32 @@ public:
         r.file.size = static_cast<std::int64_t>(bytes.size());
         r.chatId = chatId;
         r.messageId = std::stoll(id);
+        if (!caption.empty()) {
+            std::lock_guard lock(mu);
+            captions[r.messageId] = std::string(caption);
+        }
         return r;
+    }
+
+    std::vector<SavedDocument> findSavedDocuments(std::string_view captionPrefix,
+                                                   int limit) override {
+        std::vector<SavedDocument> out;
+        std::lock_guard lock(mu);
+        for (auto it = captions.rbegin(); it != captions.rend() && static_cast<int>(out.size()) < limit;
+             ++it) {
+            if (!it->second.starts_with(captionPrefix)) continue;
+            auto remoteIt = remote.find(std::to_string(it->first));
+            if (remoteIt == remote.end()) continue;
+            SavedDocument doc;
+            doc.chatId = chatId;
+            doc.messageId = it->first;
+            doc.caption = it->second;
+            doc.file.id = std::to_string(it->first);
+            doc.file.size = static_cast<std::int64_t>(remoteIt->second.size());
+            doc.date = it->first;
+            out.push_back(std::move(doc));
+        }
+        return out;
     }
 
     DownloadResult downloadRange(const std::string& fileId, std::int64_t offset, std::int64_t limit,
@@ -196,6 +225,7 @@ public:
             return false;
         }
         remote.erase(std::to_string(messageId));
+        captions.erase(messageId);
         return true;
     }
 
@@ -1278,4 +1308,213 @@ TEST(Engine, RateLimitedReadFailsFastInsteadOfSleeping) {
     const auto again = f.engine->read(id, 0, std::span<std::byte>(buf.data(), buf.size()));
     ASSERT_TRUE(again.ok) << again.error;
     EXPECT_EQ(std::memcmp(buf.data(), data.data(), buf.size()), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Performance/recovery changes: recursive remove, stats cache and encrypted vault
+// ---------------------------------------------------------------------------
+TEST(Engine, RecursiveRemoveDeletesWholeSubtreeAndRemoteMessages) {
+    Fixture f;
+    f.start(f.smallConfig());
+    std::string err;
+    const auto dir = f.engine->createDirectory(kRootId, "projects", &err);
+    ASSERT_NE(dir, 0) << err;
+    const auto nested = f.engine->createDirectory(dir, "2026", &err);
+    ASSERT_NE(nested, 0) << err;
+    const auto file = f.engine->createFile(nested, "report.bin", &err);
+    ASSERT_NE(file, 0) << err;
+    const std::string data = f.payload(40 * 1024, 91);
+    ASSERT_TRUE(f.engine->write(file, 0, std::as_bytes(std::span(data)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(file, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(file, std::chrono::seconds(10)));
+    ASSERT_EQ(f.engine->stats().syncedBytes, data.size());
+    const auto remoteBefore = f.fake.remoteCount();
+    ASSERT_GE(remoteBefore, 1u);
+
+    // Removing the root must be refused instead of wiping the whole volume.
+    std::vector<std::string> warnings;
+    std::string rootError;
+    EXPECT_FALSE(f.engine->remove(kRootId, &warnings, &rootError));
+    EXPECT_FALSE(rootError.empty());
+
+    ASSERT_TRUE(f.engine->remove(dir, &warnings, &err)) << err;
+    EXPECT_FALSE(f.store.node(dir).has_value());
+    EXPECT_FALSE(f.store.node(nested).has_value());
+    EXPECT_FALSE(f.store.node(file).has_value());
+    EXPECT_TRUE(f.store.children(kRootId).empty());
+    EXPECT_EQ(f.engine->stats().syncedBytes, 0u);
+    EXPECT_EQ(f.engine->stats().pendingBytes, 0u);
+    EXPECT_LT(f.fake.remoteCount(), remoteBefore);
+}
+
+TEST(Engine, StatsCacheTracksMutationsWithoutRecomputing) {
+    Fixture f;
+    f.start(f.smallConfig());
+    std::string err;
+    const auto id = f.engine->createFile(kRootId, "stats.bin", &err);
+    ASSERT_NE(id, 0) << err;
+    const std::string data = f.payload(32 * 1024, 92);
+    ASSERT_TRUE(f.engine->write(id, 0, std::as_bytes(std::span(data)), &err)) << err;
+    const auto pending1 = f.engine->stats();
+    const auto pending2 = f.engine->stats();
+    EXPECT_EQ(pending1.pendingBytes, data.size());
+    EXPECT_EQ(pending2.pendingBytes, data.size());
+    EXPECT_EQ(pending1.syncedBytes, 0u);
+
+    ASSERT_TRUE(f.engine->seal(id, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(id, std::chrono::seconds(10)));
+    const auto synced = f.engine->stats();
+    EXPECT_EQ(synced.pendingBytes, 0u);
+    EXPECT_EQ(synced.syncedBytes, data.size());
+
+    std::vector<std::string> warnings;
+    ASSERT_TRUE(f.engine->remove(id, &warnings, &err)) << err;
+    const auto empty = f.engine->stats();
+    EXPECT_EQ(empty.pendingBytes, 0u);
+    EXPECT_EQ(empty.syncedBytes, 0u);
+}
+
+TEST(Vault, ArchiveRoundTripRejectsWrongPassphraseTamperAndAccount) {
+    const std::string snapshot = R"({"v":1,"account":424242,"created_at":1,"nodes":[]})";
+    nyxo::security::MasterKey key = nyxo::security::MasterKey::generate();
+    std::vector<std::byte> archive;
+    std::string err;
+    ASSERT_TRUE(nyxo::vault::sealArchive(snapshot, key, 424242, "correct horse battery staple",
+                                         archive, &err, 1000))
+        << err;
+    ASSERT_FALSE(archive.empty());
+
+    nyxo::security::MasterKey opened;
+    std::string json;
+    nyxo::vault::ArchiveInfo info;
+    ASSERT_TRUE(nyxo::vault::openArchive(archive, "correct horse battery staple", 424242, opened,
+                                         json, &info, &err))
+        << err;
+    EXPECT_EQ(json, snapshot);
+    EXPECT_EQ(opened.toHex(), key.toHex());
+    EXPECT_EQ(info.accountId, 424242u);
+    EXPECT_EQ(info.iterations, 1000u);
+    opened.wipe();
+    json.clear();
+
+    // Wrong passphrase must fail and wipe any partial key.
+    EXPECT_FALSE(nyxo::vault::openArchive(archive, "wrong passphrase", 424242, opened, json, &info,
+                                          &err));
+    EXPECT_TRUE(opened.isZero());
+
+    // Wrong account must fail even with the right passphrase.
+    EXPECT_FALSE(nyxo::vault::openArchive(archive, "correct horse battery staple", 999999, opened,
+                                          json, &info, &err));
+    EXPECT_TRUE(opened.isZero());
+
+    // Flipping any byte of the wrapped key, snapshot ciphertext or header must
+    // be detected by AES-GCM authentication.
+    for (const std::size_t offset : {std::size_t{20}, std::size_t{50}, archive.size() - 20}) {
+        auto tampered = archive;
+        tampered[offset] = static_cast<std::byte>(std::to_integer<unsigned char>(tampered[offset]) ^ 0x01);
+        EXPECT_FALSE(nyxo::vault::openArchive(tampered, "correct horse battery staple", 424242,
+                                              opened, json, &info, &err))
+            << "tampering at offset " << offset << " was accepted";
+        EXPECT_TRUE(opened.isZero());
+    }
+    key.wipe();
+}
+
+TEST(Vault, BackupAndRestoreIntoFreshStoreRebuildsReadableFiles) {
+    Fixture f;
+    f.start(f.smallConfig());
+    std::string err;
+    const auto docs = f.engine->createDirectory(kRootId, "Documents", &err);
+    ASSERT_NE(docs, 0) << err;
+    const auto emptyDir = f.engine->createDirectory(docs, "Empty", &err);
+    ASSERT_NE(emptyDir, 0) << err;
+    const auto file = f.engine->createFile(docs, "photo.bin", &err);
+    ASSERT_NE(file, 0) << err;
+    const std::string data = f.payload(200 * 1024, 93);
+    ASSERT_TRUE(f.engine->write(file, 0, std::as_bytes(std::span(data)), &err)) << err;
+    ASSERT_TRUE(f.engine->seal(file, &err)) << err;
+    ASSERT_TRUE(f.engine->waitForSync(file, std::chrono::seconds(10)));
+
+    // An unsealed file has no remote copy; it must not be exported as if it did.
+    const auto pending = f.engine->createFile(kRootId, "still-uploading.bin", &err);
+    ASSERT_NE(pending, 0) << err;
+    const std::string draft = "draft";
+    ASSERT_TRUE(f.engine->write(pending, 0, std::as_bytes(std::span(draft)), &err));
+
+    constexpr std::uint64_t kAccount = 5150;
+    const std::string pass = "vault-passphrase-test";
+    const auto work = f.dir / "vault-work";
+    const auto backup = nyxo::vault::backupToTelegram(f.fake, f.store, f.key, kAccount, pass, work);
+    ASSERT_TRUE(backup.ok) << backup.error;
+    EXPECT_GT(backup.messageId, 0);
+    EXPECT_EQ(backup.nodes, 3u);  // Documents, Empty and photo.bin; not the pending file
+    EXPECT_FALSE(backup.caption.empty());
+    EXPECT_EQ(backup.caption.rfind("NYXOVAULT1", 0), 0u);
+    // The temporary encrypted archive is gone from disk.
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::is_empty(work, ec));
+
+    // A second backup rotates the single snapshot and removes the older one.
+    const auto second = nyxo::vault::backupToTelegram(f.fake, f.store, f.key, kAccount, pass, work);
+    ASSERT_TRUE(second.ok) << second.error;
+    EXPECT_GE(second.deletedOld, 1u);
+    EXPECT_EQ(f.fake.findSavedDocuments("NYXOVAULT1", 20).size(), 1u);
+
+    // Fresh device: empty metadata store, wrong passphrase is rejected before
+    // anything is changed.
+    const auto freshDb = f.dir / "fresh.db";
+    MetadataStore fresh;
+    ASSERT_TRUE(fresh.open(freshDb.string(), &err)) << err;
+    auto wrong = nyxo::vault::restoreLatestVault(f.fake, fresh, kAccount, "not the passphrase");
+    EXPECT_TRUE(wrong.found);
+    EXPECT_FALSE(wrong.ok);
+    EXPECT_TRUE(wrong.key.isZero());
+    EXPECT_EQ(fresh.allNodes().size(), 1u);
+
+    auto restored = nyxo::vault::restoreLatestVault(f.fake, fresh, kAccount, pass);
+    ASSERT_TRUE(restored.ok) << restored.error;
+    EXPECT_EQ(restored.key.toHex(), f.key.toHex());
+    EXPECT_FALSE(restored.hadLocalNodes);
+    EXPECT_EQ(restored.nodesRestored, 3u);
+
+    // The tree and remote segment references are restored; the pending file is
+    // absent by design.
+    const auto rDocs = fresh.child(kRootId, "Documents");
+    ASSERT_TRUE(rDocs.has_value());
+    EXPECT_EQ(rDocs->type, NodeType::Directory);
+    EXPECT_TRUE(fresh.child(rDocs->id, "Empty").has_value());
+    EXPECT_FALSE(fresh.child(kRootId, "still-uploading.bin").has_value());
+    const auto rFile = fresh.child(rDocs->id, "photo.bin");
+    ASSERT_TRUE(rFile.has_value());
+    EXPECT_EQ(rFile->sync, SyncState::Synced);
+    EXPECT_EQ(rFile->size, data.size());
+    EXPECT_EQ(rFile->hash, nyxo::security::sha256Hex(data));
+    const auto segs = fresh.segments(rFile->id);
+    ASSERT_EQ(segs.size(), 2u);
+    for (const auto& seg : segs) {
+        EXPECT_EQ(seg.state, SegmentState::Confirmed);
+        EXPECT_FALSE(seg.remoteFileId.empty());
+        EXPECT_TRUE(seg.stagingPath.empty());
+    }
+
+    // The restored index drives a real engine read against the same fake
+    // Telegram, proving the file's bytes are actually reachable again.
+    StorageEngine freshEngine(fresh, f.fake);
+    auto cfg = f.smallConfig();
+    cfg.ramCacheBytes = 0;  // force a remote fetch rather than a local cache hit
+    ASSERT_TRUE(freshEngine.start(cfg, &err)) << err;
+    EXPECT_EQ(readAll(freshEngine, rFile->id, 0, data.size()), data);
+    freshEngine.stop();
+
+    // Restoring the same snapshot again is a no-op merge: no duplicates, local
+    // nodes win, and the root stays unique.
+    auto again = nyxo::vault::restoreLatestVault(f.fake, fresh, kAccount, pass);
+    ASSERT_TRUE(again.ok) << again.error;
+    EXPECT_TRUE(again.hadLocalNodes);
+    EXPECT_EQ(again.nodesRestored, 0u);
+    EXPECT_EQ(fresh.allNodes().size(), 4u);
+    EXPECT_EQ(fresh.children(kRootId).size(), 1u);
+    restored.key.wipe();
+    again.key.wipe();
+    f.key.wipe();
 }

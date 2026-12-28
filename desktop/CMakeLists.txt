@@ -49,12 +49,14 @@ file(GLOB_RECURSE NYXO_SHARED_CORE_SRC CONFIGURE_DEPENDS
     ${NYXO_SHARED_DIR}/src/core/*.cpp
     ${NYXO_SHARED_DIR}/src/metadata/*.cpp
     ${NYXO_SHARED_DIR}/src/storage/*.cpp
-    ${NYXO_SHARED_DIR}/src/security/*.cpp)
+    ${NYXO_SHARED_DIR}/src/security/*.cpp
+    ${NYXO_SHARED_DIR}/src/vault/*.cpp)
 
 file(GLOB_RECURSE NYXO_CORE_SRC CONFIGURE_DEPENDS
     src/core/*.cpp src/metadata/*.cpp src/cache/*.cpp
     src/storage/*.cpp src/transfer/*.cpp src/security/*.cpp
-    src/performance/*.cpp src/app/settings.cpp src/app/prerequisites.cpp)
+    src/performance/*.cpp src/app/settings.cpp src/app/account_scope.cpp
+    src/app/prerequisites.cpp)
 
 add_library(nyxo_core STATIC
     ${NYXO_SHARED_CORE_SRC}
@@ -66,7 +68,8 @@ nyxo_warnings(nyxo_core)
 target_include_directories(nyxo_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${NYXO_SHARED_DIR}/include)
+    ${NYXO_SHARED_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 target_link_libraries(nyxo_core PUBLIC nyxo_sqlite bcrypt crypt32 advapi32 version winhttp shell32)
 target_compile_definitions(nyxo_core PUBLIC
     NYXO_VIRTUAL_CAPACITY_DEFAULT=1000000000000000ULL)

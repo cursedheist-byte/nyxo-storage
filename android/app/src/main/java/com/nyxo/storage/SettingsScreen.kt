@@ -1,7 +1,10 @@
 package com.nyxo.storage
 
+import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -25,6 +28,24 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
     private val concurrencyValue = NyxoTheme.label(activity, "", 14f, NyxoTheme.TEXT, true)
     private val selfCheckLine = NyxoTheme.label(activity, "", 12f, NyxoTheme.TEXT_SECONDARY)
     private val errorLine = NyxoTheme.label(activity, "", 13f, NyxoTheme.DANGER)
+
+    // ---- vault controls ----------------------------------------------------
+    private val vaultState =
+        NyxoTheme.label(activity, "Passphrase: not set", 13f, NyxoTheme.TEXT, true)
+    private val vaultField: EditText =
+        NyxoTheme.field(activity, "Vault passphrase (8+ characters)").apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+    private val vaultSetButton = NyxoTheme.secondaryButton(activity, "Set passphrase")
+    private val vaultForgetButton = NyxoTheme.secondaryButton(activity, "Forget passphrase")
+    private val vaultBackupButton = NyxoTheme.primaryButton(activity, "Back up now")
+    private val vaultRestoreButton = NyxoTheme.secondaryButton(activity, "Restore from Telegram")
+    private val vaultAuto = CheckBox(activity)
+    private val vaultStatus = NyxoTheme.label(
+        activity, "No vault action this session.", 12f, NyxoTheme.TEXT_SECONDARY
+    )
+    private val vaultError = NyxoTheme.label(activity, "", 13f, NyxoTheme.DANGER)
 
     init {
         val ctx = activity
@@ -130,6 +151,68 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
         recovery.addView(errorLine, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10)))
         column.addView(recovery)
 
+        // ---- encrypted vault ------------------------------------------------
+        // Makes this account's file index restorable after a fresh install or
+        // on another Android phone. The snapshot is sealed with the account
+        // master key, which itself is wrapped with a key derived from the
+        // passphrase (PBKDF2-HMAC-SHA256, 300 000 rounds) before upload to
+        // Telegram Saved Messages. The passphrase stays in memory for this
+        // session only and is never written to disk.
+        val vault = NyxoTheme.column(ctx).apply {
+            background = NyxoTheme.card(ctx)
+            setPadding(NyxoTheme.dp(ctx, 20), NyxoTheme.dp(ctx, 20),
+                NyxoTheme.dp(ctx, 20), NyxoTheme.dp(ctx, 20))
+            layoutParams = NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 14))
+        }
+        vault.addView(NyxoTheme.caption(ctx, "Encrypted vault"))
+        val vaultHint = NyxoTheme.label(
+            ctx,
+            "Back up this account's encrypted file index to Telegram Saved Messages so it "
+                + "can be restored after signing in again or on another Android device. "
+                + "The passphrase is kept in memory for this session only and is never "
+                + "stored or sent anywhere except inside the encrypted archive.",
+            12f, NyxoTheme.TEXT_SECONDARY
+        )
+        vault.addView(vaultHint, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10)))
+        vault.addView(vaultState, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 12)))
+        vault.addView(vaultField, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10)))
+        vault.addView(vaultSetButton, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10)))
+        vault.addView(vaultForgetButton, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 8)))
+        vault.addView(vaultBackupButton, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 12)))
+        vault.addView(vaultRestoreButton, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 8)))
+        vaultAuto.text = "Automatically back up changes while the passphrase is set"
+        vaultAuto.setTextColor(NyxoTheme.TEXT)
+        vaultAuto.setTextSize(13f)
+        vaultAuto.isChecked = session.vaultAutoBackupEnabled()
+        vaultAuto.setOnCheckedChangeListener { _, checked ->
+            engineSettings.vaultAutoBackup = checked
+        }
+        vault.addView(vaultAuto, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 12)))
+        vault.addView(vaultStatus, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 10)))
+        vaultError.visibility = View.GONE
+        vault.addView(vaultError, NyxoTheme.marginParams(top = NyxoTheme.dp(ctx, 8)))
+        column.addView(vault)
+
+        vaultSetButton.setOnClickListener {
+            val value = vaultField.text.toString()
+            val error = session.setVaultPassphrase(value)
+            if (error != null) {
+                showVaultError(error)
+            } else {
+                vaultField.setText("")
+                clearVaultError()
+                refresh()
+            }
+        }
+        vaultForgetButton.setOnClickListener {
+            session.clearVaultPassphrase()
+            vaultField.setText("")
+            clearVaultError()
+            refresh()
+        }
+        vaultBackupButton.setOnClickListener { startVaultBackup() }
+        vaultRestoreButton.setOnClickListener { confirmVaultRestore() }
+
         // ---- diagnostics ---------------------------------------------------
         val diagnostics = NyxoTheme.column(ctx).apply {
             background = NyxoTheme.card(ctx)
@@ -164,12 +247,27 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
         refresh()
     }
 
+    private var refreshCount = 0
+    private var lastEngineError: String? = null
+    private var shownVaultState: String? = null
+    private var shownVaultMessage: String? = null
+    private var shownVaultControls: String? = null
+
     override fun refresh() {
+        refreshCount++
+        updateVaultUi()
         if (!session.isRunning) {
-            selfCheckLine.text = "The storage engine is not running."
+            val text = "The storage engine is not running."
+            if (selfCheckLine.text != text) selfCheckLine.text = text
             return
         }
+        // The upload error only changes on a failed/cleared upload; polling the
+        // engine every third tick is enough and keeps stats() off the UI thread
+        // for two ticks out of three.
+        if (refreshCount % 3 != 1) return
         val stats = NyxoCore.stats(session.nativeHandle)
+        if (stats.uploadError == lastEngineError) return
+        lastEngineError = stats.uploadError
         // Show the engine's upload error while there is one, and clear it when
         // there is not. Leaving it up forever meant a recovered failure still
         // read as a current one, which is the kind of stale state that makes a
@@ -232,6 +330,119 @@ class SettingsScreen(activity: MainActivity, session: NyxoSession) :
     private fun clearError() {
         transientError = null
         errorLine.visibility = View.GONE
+    }
+
+    // ---- vault UI ----------------------------------------------------------
+
+    private fun showVaultError(message: String) {
+        vaultError.text = message
+        vaultError.visibility = View.VISIBLE
+    }
+
+    private fun clearVaultError() {
+        vaultError.visibility = View.GONE
+    }
+
+    private fun updateVaultUi() {
+        val passSet = session.vaultPassphraseSet()
+        val busy = session.vaultRunning()
+        val ready = session.isRunning && session.vaultReady()
+        val stateText = if (passSet) {
+            "Passphrase: set for this session (kept in memory only, not stored)"
+        } else {
+            "Passphrase: not set"
+        }
+        if (shownVaultState != stateText) {
+            shownVaultState = stateText
+            vaultState.text = stateText
+        }
+        val message = session.vaultMessage().ifEmpty {
+            if (busy) "Working..." else "No vault action this session."
+        }
+        if (shownVaultMessage != message) {
+            shownVaultMessage = message
+            vaultStatus.text = message
+        }
+        val canOperate = passSet && ready && !busy
+        val controlsKey = "$passSet|$ready|$busy"
+        if (shownVaultControls != controlsKey) {
+            shownVaultControls = controlsKey
+            vaultSetButton.isEnabled = !busy
+            vaultForgetButton.isEnabled = passSet && !busy
+            vaultBackupButton.isEnabled = canOperate
+            vaultRestoreButton.isEnabled = canOperate
+            vaultAuto.isEnabled = passSet && !busy
+            vaultField.isEnabled = !busy
+        }
+        val auto = session.vaultAutoBackupEnabled()
+        if (vaultAuto.isChecked != auto) {
+            vaultAuto.setOnCheckedChangeListener(null)
+            vaultAuto.isChecked = auto
+            vaultAuto.setOnCheckedChangeListener { _, checked ->
+                engineSettings.vaultAutoBackup = checked
+            }
+        }
+    }
+
+    private fun startVaultBackup() {
+        if (session.vaultRunning()) return
+        val typed = vaultField.text.toString().ifEmpty { null }
+        if (typed != null && typed.length < 8) {
+            showVaultError("Use a vault passphrase with at least 8 characters.")
+            return
+        }
+        if (typed != null) vaultField.setText("")
+        clearVaultError()
+        Thread({
+            val outcome = session.performVaultBackup(typed, automatic = false)
+            activity.runOnUiThread {
+                if (outcome == null) {
+                    showVaultError("Another vault operation is already running.")
+                } else if (!outcome.ok) {
+                    showVaultError(outcome.message)
+                } else {
+                    clearVaultError()
+                }
+                refresh()
+            }
+        }, "nyxo-vault-backup").start()
+        refresh()
+    }
+
+    private fun confirmVaultRestore() {
+        if (session.vaultRunning()) return
+        val typed = vaultField.text.toString().ifEmpty { null }
+        if (typed != null && typed.length < 8) {
+            showVaultError("Use a vault passphrase with at least 8 characters.")
+            return
+        }
+        androidx.appcompat.app.AlertDialog.Builder(activity)
+            .setTitle("Restore from Telegram")
+            .setMessage(
+                "Restore this account's encrypted file index from the latest Telegram vault "
+                    + "backup?\n\nExisting local files are kept; a file whose local content "
+                    + "differs from the backup is never overwritten."
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Restore") { _, _ ->
+                if (typed != null) vaultField.setText("")
+                clearVaultError()
+                Thread({
+                    val outcome = session.performVaultRestore(typed)
+                    activity.runOnUiThread {
+                        if (outcome != null) {
+                            androidx.appcompat.app.AlertDialog.Builder(activity)
+                                .setTitle("Restore from Telegram")
+                                .setMessage(outcome.message)
+                                .setPositiveButton("OK", null)
+                                .show()
+                        }
+                        refresh()
+                    }
+                }, "nyxo-vault-restore").start()
+                refresh()
+            }
+            .show()
     }
 
     /** Runs a maintenance action off the UI thread and reports the count. */

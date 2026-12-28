@@ -501,6 +501,43 @@ std::filesystem::path tempInstallerPath(const wchar_t* name) {
     return dir / name;
 }
 
+// Downloaded installers live under %LOCALAPPDATA%\NYXO\cache until they have
+// run. A cancelled UAC prompt or a retry then reuses the bytes already on disk
+// instead of downloading the runtime again. A file only appears under its
+// final name after a complete download (the transfer lands in a .part file
+// first), so a truncated download can never be mistaken for a cached one.
+std::filesystem::path installerCacheDir() {
+    std::array<wchar_t, MAX_PATH> buf{};
+    const DWORD n = ::GetEnvironmentVariableW(L"LOCALAPPDATA", buf.data(),
+                                              static_cast<DWORD>(buf.size()));
+    std::filesystem::path dir;
+    if (n > 0 && n < buf.size()) {
+        dir = std::filesystem::path(std::wstring(buf.data(), n)) / L"NYXO" / L"cache";
+    } else {
+        dir = std::filesystem::path(executableDirectory()) / L"cache";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return ec ? std::filesystem::path() : dir;
+}
+
+const wchar_t* installerFileName(const Prerequisite& p, bool isMsi) {
+    switch (p.id) {
+        case PrerequisiteId::VisualCppRuntime:
+            return L"vc_redist.x64.exe";
+        case PrerequisiteId::WinFspDriver:
+            return L"winfsp-2.2.26323.msi";
+    }
+    return isMsi ? L"nyxo-prerequisite.msi" : L"nyxo-prerequisite.exe";
+}
+
+bool installerCached(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+    const auto size = std::filesystem::file_size(path, ec);
+    return !ec && size > 0;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -552,17 +589,49 @@ InstallResult installMissing(const std::vector<Prerequisite>& prerequisites,
 
         const std::wstring url = toWide(p.downloadUrl);
         const bool isMsi = url.size() > 4 && url.substr(url.size() - 4) == L".msi";
+        const std::filesystem::path cacheDir = installerCacheDir();
         const std::filesystem::path target =
-            tempInstallerPath(isMsi ? L"nyxo-prerequisite.msi" : L"nyxo-prerequisite.exe");
+            cacheDir.empty() ? tempInstallerPath(installerFileName(p, isMsi))
+                             : cacheDir / installerFileName(p, isMsi);
 
         std::string error;
-        if (!downloadToFile(url, target, [&](const InstallProgress& step) {
-                if (progress) progress(InstallProgress{p.name + ": " + step.step, step.fraction});
-            },
-                            &error)) {
-            result.failed.push_back(p.name + ": " + error);
-            if (result.error.empty()) result.error = p.name + ": " + error;
-            continue;
+        if (installerCached(target)) {
+            // A previous attempt downloaded the installer but the UAC prompt
+            // was dismissed or the app was closed before it ran. Reuse it
+            // instead of spending the same mobile data or Wi-Fi quota again.
+            if (progress) {
+                progress(InstallProgress{
+                    "Using the " + p.name + " installer already downloaded...", -1.0});
+            }
+        } else {
+            const std::filesystem::path partial = target.wstring() + L".part";
+            std::error_code ec;
+            std::filesystem::remove(partial, ec);
+            if (!downloadToFile(url, partial, [&](const InstallProgress& step) {
+                    if (progress) {
+                        progress(InstallProgress{p.name + ": " + step.step, step.fraction});
+                    }
+                },
+                                &error)) {
+                std::filesystem::remove(partial, ec);
+                result.failed.push_back(p.name + ": " + error);
+                if (result.error.empty()) result.error = p.name + ": " + error;
+                continue;
+            }
+            std::filesystem::rename(partial, target, ec);
+            if (ec) {
+                ec.clear();
+                std::filesystem::remove(target, ec);
+                std::filesystem::rename(partial, target, ec);
+            }
+            if (ec) {
+                std::error_code ignored;
+                std::filesystem::remove(partial, ignored);
+                const std::string why = "the installer could not be saved (" + ec.message() + ")";
+                result.failed.push_back(p.name + ": " + why);
+                if (result.error.empty()) result.error = p.name + ": " + why;
+                continue;
+            }
         }
 
         if (progress) progress(InstallProgress{"Installing " + p.name + "...", -1.0});
@@ -574,10 +643,10 @@ InstallResult installMissing(const std::vector<Prerequisite>& prerequisites,
             result.elevatedDeclined = true;
             result.failed.push_back(p.name + ": " + run.error);
             if (result.error.empty()) result.error = run.error;
-            std::error_code ec;
-            std::filesystem::remove(target, ec);
-            // The user said no. Asking again for the next item would just
-            // repeat the same prompt, so stop here and let them decide.
+            // The user said no. Keep the downloaded installer so pressing
+            // "Install and continue" again does not download it a second time.
+            // Asking again for the next item would just repeat the same
+            // prompt, so stop here and let them decide.
             break;
         }
         if (!run.launched || !installSucceeded(run.exitCode)) {
@@ -587,11 +656,13 @@ InstallResult installMissing(const std::vector<Prerequisite>& prerequisites,
                                         : run.error;
             result.failed.push_back(p.name + ": " + why);
             if (result.error.empty()) result.error = p.name + ": " + why;
+            // Drop the cached copy so a damaged download is replaced on retry.
             std::error_code ec;
             std::filesystem::remove(target, ec);
             continue;
         }
 
+        // Installed: remove the cached installer once it is no longer needed.
         std::error_code ec;
         std::filesystem::remove(target, ec);
         result.installed.push_back(p.name);

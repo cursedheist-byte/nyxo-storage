@@ -220,6 +220,16 @@ struct TdlibClient::Impl {
     std::map<std::string, std::shared_ptr<Pending>> pending;
     std::map<std::int64_t, RemoteFile> files;
     std::map<std::int64_t, SendOutcome> sends;
+    // Durable remote ids already swapped for a session-local file id. Every
+    // resolved block would otherwise repeat the getRemoteFile round trip.
+    std::map<std::string, std::int64_t> resolved;
+    // Saved Messages chat id, resolved once per authorized account. Without it
+    // every upload called createPrivateChat(force=true) first.
+    std::int64_t savedChatId = 0;
+    std::int64_t savedChatUserId = 0;
+    // Bumped by notifyWaiters() under mu; lets waitUntil() sleep until a real
+    // event or its deadline instead of waking ten times a second.
+    std::uint64_t waitGeneration = 0;
 
     // TDLib can report a flood wait as an unsolicited "error" update while an
     // upload or download is still in flight (the request was accepted, then the
@@ -238,6 +248,24 @@ struct TdlibClient::Impl {
         if (seconds) *seconds = rateLimitSeconds;
         if (message) *message = rateLimitMessage;
         return true;
+    }
+
+    // Caller holds mu. Keeps a long-lived session from accumulating every file
+    // and send result TDLib ever reports; current transfers carry the highest
+    // ids and are evicted last.
+    template <typename Map>
+    static void capMapLocked(Map& map) {
+        constexpr std::size_t kLimit = 1024;
+        while (map.size() > kLimit) map.erase(map.begin());
+    }
+
+    // Caller holds mu.
+    void rememberResolvedLocked(const std::string& ref, std::int64_t local) {
+        if (resolved.size() >= 1024) {
+            auto it = resolved.begin();
+            for (int i = 0; i < 256 && it != resolved.end(); ++i) it = resolved.erase(it);
+        }
+        resolved[ref] = local;
     }
 
     // ---- receiver thread -------------------------------------------------
@@ -290,6 +318,7 @@ struct TdlibClient::Impl {
             if (file.valid()) {
                 std::lock_guard lock(mu);
                 files[std::stoll(file.id)] = file;
+                capMapLocked(files);
             }
             notifyWaiters();
         } else if (type == "updateMessageSendSucceeded") {
@@ -301,6 +330,7 @@ struct TdlibClient::Impl {
                 std::lock_guard lock(mu);
                 sends[oldId] = SendOutcome{true, {}, newId};
                 sends[newId] = SendOutcome{true, {}, newId};
+                capMapLocked(sends);
             }
             notifyWaiters();
         } else if (type == "updateMessageSendFailed") {
@@ -313,6 +343,7 @@ struct TdlibClient::Impl {
                 std::lock_guard lock(mu);
                 sends[oldId] = SendOutcome{false, text, newId, retryAfterSeconds(err)};
                 sends[newId] = SendOutcome{false, text, newId, retryAfterSeconds(err)};
+                capMapLocked(sends);
             }
             notifyWaiters();
         } else if (type == "error") {
@@ -341,6 +372,8 @@ struct TdlibClient::Impl {
         if (file.valid()) {
             std::lock_guard lock(mu);
             files[std::stoll(file.id)] = file;
+            capMapLocked(files);
+            if (!file.remoteId.empty()) rememberResolvedLocked(file.remoteId, std::stoll(file.id));
         }
     }
 
@@ -358,6 +391,14 @@ struct TdlibClient::Impl {
             }
             if (mapped == AuthState::Error) {
                 lastError = "unsupported authorization state: " + type;
+            }
+            if (mapped != AuthState::Ready) {
+                // File ids belong to one authorized session: once the account
+                // leaves Ready they are no longer worth remembering, and the
+                // Saved Messages chat must be resolved again after login.
+                resolved.clear();
+                savedChatId = 0;
+                savedChatUserId = 0;
             }
         }
         if (mapped == AuthState::WaitTdlibParameters) {
@@ -386,12 +427,19 @@ struct TdlibClient::Impl {
                     account.username = u["active_usernames"][0].get<std::string>();
                 }
             }
+            if (savedChatUserId != 0 && savedChatUserId != account.userId) {
+                savedChatId = 0;
+                savedChatUserId = 0;
+            }
         }
         notifyWaiters();
     }
 
     void notifyWaiters() {
-        { std::lock_guard lock(mu); }
+        {
+            std::lock_guard lock(mu);
+            ++waitGeneration;
+        }
         waitCv.notify_all();
     }
 
@@ -475,14 +523,23 @@ struct TdlibClient::Impl {
             return 0;
         }
         const bool numeric = ref.find_first_not_of("0123456789") == std::string::npos;
-        // A decimal string that TDLib still knows in this session is usable.
         if (numeric) {
             const std::int64_t local = std::stoll(ref);
+            {
+                std::lock_guard lock(mu);
+                if (files.contains(local)) return local;
+                if (const auto cached = resolved.find(ref); cached != resolved.end()) {
+                    return cached->second;
+                }
+            }
             const json probe = request(json{{"@type", "getFile"}, {"file_id", local}}, 30s);
             if (probe.value("@type", "") == "file") {
                 const RemoteFile rf = parseFile(probe);
                 std::lock_guard lock(mu);
                 files[local] = rf;
+                capMapLocked(files);
+                rememberResolvedLocked(ref, local);
+                if (!rf.remoteId.empty()) rememberResolvedLocked(rf.remoteId, local);
                 return local;
             }
             // It came from an older build that stored a session-local id, which
@@ -491,25 +548,101 @@ struct TdlibClient::Impl {
             return 0;
         }
         // Only a durable remote id can be mapped back to a file in this session.
-        for (const char* type : {"fileTypeDocument", "fileTypePhoto", "fileTypeUnknown",
-                                 "fileTypeVideo", "fileTypeAudio"}) {
+        // Our files are documents, so try that first and only fall back to the
+        // generic type when Telegram says the document lookup was rejected; a
+        // rate limit or timeout must not multiply into five long requests.
+        {
+            std::lock_guard lock(mu);
+            if (const auto cached = resolved.find(ref); cached != resolved.end()) {
+                return cached->second;
+            }
+        }
+        for (const char* type : {"fileTypeDocument", "fileTypeUnknown"}) {
             const json resp = request(json{{"@type", "getRemoteFile"},
                                            {"remote_file_id", ref},
                                            {"file_type", {{"@type", type}}}},
-                                      60s);
+                                      20s);
             if (resp.value("@type", "") == "file") {
                 const RemoteFile rf = parseFile(resp);
-                const std::int64_t local = std::stoll(rf.id);
-                {
-                    std::lock_guard lock(mu);
-                    files[local] = rf;
+                std::int64_t local = 0;
+                try {
+                    local = rf.id.empty() ? 0 : std::stoll(rf.id);
+                } catch (...) {
+                    local = 0;
                 }
+                if (local == 0) break;
+                std::lock_guard lock(mu);
+                files[local] = rf;
+                capMapLocked(files);
+                rememberResolvedLocked(ref, local);
                 return local;
             }
-            if (resp.value("@type", "") != "error") break;
+            const int code = resp.value("code", 0);
+            if (code == 408 || code == 429 || code >= 500) break;
         }
         if (error) *error = "remote file is not reachable: " + ref;
         return 0;
+    }
+
+    // Resolves the Saved Messages chat for the current account, caching it for
+    // the lifetime of the session. Shared by file uploads and vault lookups.
+    bool resolveSavedChat(std::int64_t* chatIdOut, BackendError* codeOut,
+                          std::int64_t* retryAfterOut, std::string* errorOut) {
+        if (chatIdOut) *chatIdOut = 0;
+        if (codeOut) *codeOut = BackendError::Unknown;
+        if (retryAfterOut) *retryAfterOut = 0;
+        if (client == nullptr) {
+            if (codeOut) *codeOut = BackendError::Unavailable;
+            if (errorOut) *errorOut = "TDLib is not started";
+            return false;
+        }
+        std::int64_t selfUserId = 0;
+        {
+            std::lock_guard lock(mu);
+            if (authState != AuthState::Ready) {
+                if (codeOut) *codeOut = BackendError::NotAuthorized;
+                if (errorOut) *errorOut = "Telegram is not authorized yet";
+                return false;
+            }
+            selfUserId = account.userId;
+        }
+        if (selfUserId == 0) {
+            if (codeOut) *codeOut = BackendError::NotAuthorized;
+            if (errorOut) *errorOut = "account info is not available yet";
+            return false;
+        }
+        {
+            std::lock_guard lock(mu);
+            if (savedChatId != 0 && savedChatUserId == selfUserId) {
+                if (chatIdOut) *chatIdOut = savedChatId;
+                if (codeOut) *codeOut = BackendError::None;
+                return true;
+            }
+        }
+        const json privateChat = request(
+            json{{"@type", "createPrivateChat"}, {"user_id", selfUserId}, {"force", true}});
+        if (privateChat.value("@type", "") != "chat") {
+            BackendError code = BackendError::Unknown;
+            const std::string text = fail(privateChat, &code);
+            if (codeOut) *codeOut = code;
+            if (retryAfterOut) *retryAfterOut = retryAfterSeconds(privateChat);
+            if (errorOut) *errorOut = text;
+            return false;
+        }
+        const std::int64_t chatId = privateChat.value("id", std::int64_t{0});
+        if (chatId == 0) {
+            if (codeOut) *codeOut = BackendError::Unknown;
+            if (errorOut) *errorOut = "TDLib returned a private chat without an id";
+            return false;
+        }
+        {
+            std::lock_guard lock(mu);
+            savedChatId = chatId;
+            savedChatUserId = selfUserId;
+        }
+        if (chatIdOut) *chatIdOut = chatId;
+        if (codeOut) *codeOut = BackendError::None;
+        return true;
     }
 
     std::optional<RemoteFile> lookupFile(std::int64_t id) const {
@@ -521,12 +654,22 @@ struct TdlibClient::Impl {
 
     bool waitUntil(const std::function<bool()>& pred, std::chrono::milliseconds timeout) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::uint64_t seen = 0;
+        {
+            std::lock_guard lock(mu);
+            seen = waitGeneration;
+        }
         while (running.load(std::memory_order_relaxed)) {
             if (pred()) return true;
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
+            if (std::chrono::steady_clock::now() >= deadline) return false;
             std::unique_lock lock(mu);
-            waitCv.wait_until(lock, std::min(deadline, now + 100ms));
+            // The predicate locks mu itself, so it cannot be handed to
+            // wait_until; a generation counter closes the check-then-sleep gap.
+            if (waitGeneration != seen) {
+                seen = waitGeneration;
+                continue;
+            }
+            waitCv.wait_until(lock, deadline);
         }
         return false;
     }
@@ -585,6 +728,16 @@ bool TdlibClient::start(const BackendConfig& config, std::string* error) {
     if (ec) return fail("cannot create TDLib files directory: " + ec.message());
 
     impl_->config = config;
+    {
+        // A restarted client gets a fresh TDLib session; nothing cached under
+        // the previous one (local file ids, Saved Messages chat) stays valid.
+        std::lock_guard lock(impl_->mu);
+        impl_->files.clear();
+        impl_->sends.clear();
+        impl_->resolved.clear();
+        impl_->savedChatId = 0;
+        impl_->savedChatUserId = 0;
+    }
     impl_->client = impl_->api.create();
     if (impl_->client == nullptr) return fail("td_json_client_create failed");
 
@@ -601,12 +754,28 @@ bool TdlibClient::start(const BackendConfig& config, std::string* error) {
     }
     impl_->sendRaw(json{{"@type", "setLogVerbosityLevel"},
                         {"new_verbosity_level", config.logVerbosity}});
+    // Keep TDLib from growing its cache without bound and from discarding
+    // downloaded segments that are still likely to be read again: evicted
+    // segments are silently fetched from Telegram a second time. Local
+    // network statistics are also unnecessary for this client.
+    const auto setOption = [this](const char* name, const json& value) {
+        (void)impl_->request(
+            json{{"@type", "setOption"}, {"name", name}, {"value", value}}, 5s);
+    };
+    setOption("disable_network_statistics", true);
+    setOption("disable_persistent_network_statistics", true);
+    setOption("use_storage_optimizer", true);
+    setOption("storage_max_files_size", 256 * 1024);  // KiB: 256 MiB
+    setOption("storage_max_time_from_last_access", 7 * 24 * 60 * 60);
     return true;
 }
 
 void TdlibClient::stop() {
     if (!impl_ || impl_->client == nullptr) return;
     impl_->running = false;
+    // Wake upload/download loops before joining so they return Cancelled
+    // instead of sitting out their poll interval.
+    impl_->notifyWaiters();
     if (impl_->receiver.joinable()) impl_->receiver.join();
     impl_->api.destroy(impl_->client);
     impl_->client = nullptr;
@@ -759,7 +928,7 @@ void TdlibClient::logOut() {
 }
 
 UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
-                                     const ProgressFn& onProgress) {
+                                     const ProgressFn& onProgress, std::string_view caption) {
     // TDLib queues uploads through its own scheduler; the priority argument is
     // accepted for interface symmetry with downloadRange and currently unused.
     (void)priority;
@@ -781,48 +950,37 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
     std::int64_t selfUserId = 0;
     {
         std::lock_guard lock(impl_->mu);
-        if (impl_->authState != AuthState::Ready) {
-            result.error = BackendError::NotAuthorized;
-            result.message = "Telegram is not authorized yet";
-            return result;
-        }
         selfUserId = impl_->account.userId;
-    }
-    if (selfUserId == 0) {
-        result.error = BackendError::NotAuthorized;
-        result.message = "account info is not available yet";
-        return result;
     }
 
     // Saved Messages is a private chat with ourselves, and TDLib addresses a
-    // chat by its chat id, not by the user id. Sending straight to the user id
-    // fails with "Chat not found", so the chat has to be resolved first;
-    // createPrivateChat is the supported call for that.
-    const json privateChat = impl_->request(
-        json{{"@type", "createPrivateChat"}, {"user_id", selfUserId}, {"force", true}});
-    if (privateChat.value("@type", "") != "chat") {
-        BackendError code = BackendError::Unknown;
-        result.message = impl_->fail(privateChat, &code);
-        result.error = code;
-        result.retryAfterSeconds = retryAfterSeconds(privateChat);
+    // chat by its chat id, not by the user id. The resolution and its cache
+    // live in resolveSavedChat(), shared with the vault search.
+    std::int64_t chatId = 0;
+    BackendError chatError = BackendError::Unknown;
+    std::int64_t chatRetry = 0;
+    std::string chatMessage;
+    if (!impl_->resolveSavedChat(&chatId, &chatError, &chatRetry, &chatMessage)) {
+        result.error = chatError;
+        result.message = chatMessage;
+        result.retryAfterSeconds = chatRetry;
         if (result.retryAfterSeconds > 0) result.error = BackendError::RateLimited;
         return result;
     }
-    const std::int64_t chatId = privateChat.value("id", std::int64_t{0});
-    if (chatId == 0) {
-        result.error = BackendError::Unknown;
-        result.message = "TDLib returned a private chat without an id";
-        return result;
-    }
 
+    json inputMessage = {
+        {"@type", "inputMessageDocument"},
+        {"document",
+         {{"@type", "inputDocument"},
+          {"document", {{"@type", "inputFileLocal"}, {"path", localPath}}}}},
+    };
+    if (!caption.empty()) {
+        inputMessage["caption"] = {{"@type", "formattedText"}, {"text", std::string(caption)}};
+    }
     const json sendRequest = {
         {"@type", "sendMessage"},
         {"chat_id", chatId},
-        {"input_message_content",
-         {{"@type", "inputMessageDocument"},
-          {"document",
-           {{"@type", "inputDocument"},
-            {"document", {{"@type", "inputFileLocal"}, {"path", localPath}}}}}}},
+        {"input_message_content", std::move(inputMessage)},
     };
     const json sent = impl_->request(sendRequest, 60s);
     if (sent.value("@type", "") == "error") {
@@ -833,6 +991,12 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
         // TDLib reports flood waits as 429 here; keep the classification even
         // when the server attaches the wait to another code.
         if (result.retryAfterSeconds > 0) result.error = BackendError::RateLimited;
+        {
+            // The cached chat may have gone stale (chat recreated after a
+            // logout on another client); resolve it again next time.
+            std::lock_guard lock(impl_->mu);
+            if (impl_->savedChatUserId == selfUserId) impl_->savedChatId = 0;
+        }
         return result;
     }
     if (sent.value("@type", "") != "message") {
@@ -941,7 +1105,16 @@ UploadResult TdlibClient::uploadFile(const std::string& localPath, int priority,
             result.message = "upload confirmation timed out";
             return result;
         }
-        impl_->waitUntil([&] { return !impl_->running.load(std::memory_order_relaxed); }, 100ms);
+        // Sleep until the confirmation (or a rate-limit error) actually arrives;
+        // the predicate re-checks state under mu and the receiver bumps the
+        // generation on every relevant update, so 500 ms here is only a safety
+        // net, not a polling rate.
+        impl_->waitUntil([&] {
+            if (!impl_->running.load(std::memory_order_relaxed)) return true;
+            std::lock_guard lock(impl_->mu);
+            return impl_->sends.contains(sentId) ||
+                   impl_->rateLimitGeneration != rateGeneration;
+        }, 500ms);
     }
     result.error = BackendError::Cancelled;
     result.message = "upload cancelled because the client is stopping";
@@ -1007,6 +1180,8 @@ DownloadResult TdlibClient::downloadRange(const std::string& fileId, std::int64_
         std::lock_guard lock(impl_->mu);
         rateGeneration = impl_->rateLimitGeneration;
     }
+    std::int64_t lastPrefix = -1;
+    std::int64_t lastSize = -1;
     while (impl_->running.load(std::memory_order_relaxed)) {
         RemoteFile cur = initial;
         std::int64_t floodWait = 0;
@@ -1030,7 +1205,11 @@ DownloadResult TdlibClient::downloadRange(const std::string& fileId, std::int64_
                 return result;
             }
         }
-        if (onProgress) onProgress(TransferProgress{cur.id, cur.downloadedPrefix, cur.size});
+        if (onProgress && (cur.downloadedPrefix != lastPrefix || cur.size != lastSize)) {
+            lastPrefix = cur.downloadedPrefix;
+            lastSize = cur.size;
+            onProgress(TransferProgress{cur.id, cur.downloadedPrefix, cur.size});
+        }
         if (cur.downloadComplete || cur.downloadedPrefix >= target) {
             result.error = BackendError::None;
             result.file = cur;
@@ -1044,10 +1223,11 @@ DownloadResult TdlibClient::downloadRange(const std::string& fileId, std::int64_
         impl_->waitUntil([&] {
             if (!impl_->running.load(std::memory_order_relaxed)) return true;
             std::lock_guard lock(impl_->mu);
+            if (impl_->rateLimitGeneration != rateGeneration) return true;
             auto it = impl_->files.find(id);
             if (it == impl_->files.end()) return false;
             return it->second.downloadComplete || it->second.downloadedPrefix >= target;
-        }, 100ms);
+        }, 500ms);
     }
     result.error = BackendError::Cancelled;
     result.message = "download cancelled because the client is stopping";
@@ -1117,6 +1297,66 @@ RemoteFile TdlibClient::fileInfo(const std::string& fileId) {
         impl_->fail(resp);
     }
     return rf;
+}
+
+std::vector<SavedDocument> TdlibClient::findSavedDocuments(std::string_view captionPrefix,
+                                                           int limit) {
+    std::vector<SavedDocument> out;
+    if (impl_->client == nullptr || captionPrefix.empty() || limit <= 0) return out;
+    limit = std::min(limit, 100);
+
+    std::int64_t chatId = 0;
+    BackendError chatError = BackendError::Unknown;
+    std::int64_t chatRetry = 0;
+    std::string chatMessage;
+    if (!impl_->resolveSavedChat(&chatId, &chatError, &chatRetry, &chatMessage)) return out;
+
+    const json resp = impl_->request(
+        json{{"@type", "searchChatMessages"},
+             {"chat_id", chatId},
+             {"topic_id", nullptr},
+             {"query", std::string(captionPrefix)},
+             {"sender_id", nullptr},
+             {"from_message_id", 0},
+             {"offset", 0},
+             {"limit", limit},
+             {"filter", {{"@type", "searchMessagesFilterDocument"}}}},
+        30s);
+    if (resp.value("@type", "") != "foundChatMessages") {
+        impl_->fail(resp);
+        return out;
+    }
+    if (!resp.contains("messages") || !resp["messages"].is_array()) return out;
+    for (const auto& msg : resp["messages"]) {
+        if (!msg.is_object()) continue;
+        const auto& content = msg.value("content", json::object());
+        if (content.value("@type", "") != "messageDocument") continue;
+        if (!content.contains("document") || !content["document"].is_object()) continue;
+        const auto& document = content["document"];
+        std::string caption;
+        if (document.contains("caption") && document["caption"].is_object()) {
+            caption = document["caption"].value("text", "");
+        }
+        if (!caption.starts_with(captionPrefix)) continue;
+        if (!document.contains("document") || !document["document"].is_object()) continue;
+        const RemoteFile rf = parseFile(document["document"]);
+        if (!rf.valid()) continue;
+        SavedDocument doc;
+        doc.chatId = msg.value("chat_id", chatId);
+        doc.messageId = msg.value("id", std::int64_t{0});
+        doc.caption = std::move(caption);
+        doc.file = rf;
+        doc.date = msg.value("date", std::int64_t{0});
+        if (doc.messageId == 0) continue;
+        out.push_back(std::move(doc));
+        std::lock_guard lock(impl_->mu);
+        impl_->files[std::stoll(rf.id)] = rf;
+        impl_->capMapLocked(impl_->files);
+    }
+    std::sort(out.begin(), out.end(), [](const SavedDocument& a, const SavedDocument& b) {
+        return a.messageId > b.messageId;
+    });
+    return out;
 }
 
 bool TdlibClient::deleteRemote(std::int64_t chatId, std::int64_t messageId, std::string* error) {

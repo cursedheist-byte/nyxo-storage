@@ -44,7 +44,8 @@ file(GLOB_RECURSE NYXO_SHARED_SRC CONFIGURE_DEPENDS
     ${NYXO_SHARED_DIR}/src/core/*.cpp
     ${NYXO_SHARED_DIR}/src/metadata/*.cpp
     ${NYXO_SHARED_DIR}/src/storage/*.cpp
-    ${NYXO_SHARED_DIR}/src/telegram/*.cpp)
+    ${NYXO_SHARED_DIR}/src/telegram/*.cpp
+    ${NYXO_SHARED_DIR}/src/vault/*.cpp)
 
 # The Android platform seam: library loading, environment, threads, plus the
 # AES-256-GCM and SHA-256 implementations behind the shared security headers.

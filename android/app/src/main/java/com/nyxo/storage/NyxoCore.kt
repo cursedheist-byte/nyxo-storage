@@ -44,27 +44,52 @@ object NyxoCore {
         fun onProgress(transferred: Long, total: Long, flags: Long)
     }
 
+    /**
+     * Persists a master key recovered from an encrypted vault before the core
+     * adopts it. Implemented in Kotlin by wrapping the key with Android
+     * Keystore (MasterKeyStore.importMasterKeyHex). Returning false aborts the
+     * restore so the native and Keystore keys can never diverge.
+     */
+    fun interface MasterKeySink {
+        fun persistMasterKey(hex: String): Boolean
+    }
+
     // ---- lifecycle --------------------------------------------------------
     external fun nativeCreate(): Long
     external fun nativeDestroy(handle: Long)
 
     /**
-     * Starts the core: opens the metadata database, loads TDLib and begins
-     * authorizing. [masterKeyHex] is the 64-character hex master key; without
-     * it start() refuses, because every block is encrypted with it.
+     * Starts the core: opens the metadata database for one account scope,
+     * loads TDLib and begins authorizing. [masterKeyHex] is the 64-character
+     * hex master key for [accountRoot]'s store; [tdlibKeyHex] is the stable
+     * per-install key for TDLib's own database (kept separate so a vault
+     * restore can adopt a different master key without locking TDLib out).
      */
     external fun nativeStart(
         handle: Long,
         dataDir: String,
         apiId: String,
         apiHash: String,
+        accountRoot: String,
         masterKeyHex: String,
+        tdlibKeyHex: String,
         deviceModel: String,
         systemVersion: String,
         sessionPassword: String,
         cacheMegabytes: Int,
         uploadConcurrency: Int,
         listener: ProgressListener?
+    ): Boolean
+
+    /**
+     * Re-targets the open metadata store and engine at another Telegram
+     * account's local scope while keeping the running TDLib session. Used when
+     * a login resolves to a different account than the offline startup scope.
+     */
+    external fun nativeSetScope(
+        handle: Long,
+        accountRoot: String,
+        masterKeyHex: String
     ): Boolean
 
     external fun nativeStop(handle: Long)
@@ -77,6 +102,7 @@ object NyxoCore {
     external fun nativeAuthState(handle: Long): String
     external fun nativeConnectionState(handle: Long): String
     external fun nativeAccount(handle: Long): String
+    external fun nativeAccountId(handle: Long): Long
 
     external fun nativeSubmitPhoneNumber(handle: Long, phone: String): Boolean
     external fun nativeSubmitCode(handle: Long, code: String): Boolean
@@ -88,6 +114,33 @@ object NyxoCore {
     external fun nativeRequestQrLogin(handle: Long)
     external fun nativeQrLink(handle: Long): String
     external fun nativeLogOut(handle: Long)
+
+    // ---- encrypted index vault --------------------------------------------
+    /**
+     * "accountId|authReady(0/1)|metadataVersion" — cheap snapshot used by the
+     * automatic backup trigger. No SQL aggregates, so polling it is cheap.
+     */
+    external fun nativeVaultStatus(handle: Long): String
+
+    /**
+     * Seals the synced metadata snapshot with the account master key, wraps the
+     * master key with [passphrase], uploads it to Telegram Saved Messages and
+     * removes older snapshots. Returns "OK||message" or "ERROR||message".
+     */
+    external fun nativeVaultBackup(handle: Long, passphrase: String): String
+
+    /**
+     * Downloads the newest vault snapshot, opens it with [passphrase] and
+     * restores it into the current account's metadata store. When the vault
+     * carries a different master key and the local store is empty, the key is
+     * persisted through [keySink] before being adopted. Returns
+     * "OK|adoptedKeyHexOrEmpty|message" or "ERROR||message".
+     */
+    external fun nativeVaultRestore(
+        handle: Long,
+        passphrase: String,
+        keySink: MasterKeySink?
+    ): String
 
     // ---- volume -----------------------------------------------------------
     /** Virtual capacity in bytes: one petabyte, exposed as the provider volume. */
@@ -121,11 +174,14 @@ object NyxoCore {
     /** "pending|synced|queued|active|cache|hits|misses|error" */
     external fun nativeStats(handle: Long): String
 
-    /** One entry per line: `id\tparentId\tisDir\tstate\tsize\tname`. */
+    /** One entry per line: `id\tparentId\tisDir\tstate\tsize\tmodifiedAt\tname`. */
     external fun nativeListDirectory(handle: Long, parentId: Long): String
 
-    /** "id|parentId|isDir|state|size|name" or "" when absent. */
+    /** "id|parentId|isDir|state|size|modifiedAt|name" or "" when absent. */
     external fun nativeStat(handle: Long, nodeId: Long): String
+
+    /** True when `nodeId` is somewhere below `parentId` in the metadata tree. */
+    external fun nativeIsChild(handle: Long, parentId: Long, nodeId: Long): Boolean
 
     // ---- convenience ------------------------------------------------------
 
@@ -136,6 +192,7 @@ object NyxoCore {
         val isDirectory: Boolean,
         val state: String,
         val size: Long,
+        val modifiedAt: Long,
         val name: String
     )
 
@@ -144,14 +201,15 @@ object NyxoCore {
         if (raw.isEmpty()) return emptyList()
         return raw.lineSequence().filter { it.isNotEmpty() }.mapNotNull { line ->
             val parts = line.split('\t')
-            if (parts.size < 6) return@mapNotNull null
+            if (parts.size < 7) return@mapNotNull null
             Entry(
                 id = parts[0].toLongOrNull() ?: return@mapNotNull null,
                 parentId = parts[1].toLongOrNull() ?: 0L,
                 isDirectory = parts[2] == "1",
                 state = parts[3],
                 size = parts[4].toLongOrNull() ?: 0L,
-                name = parts.drop(5).joinToString("\t")
+                modifiedAt = parts[5].toLongOrNull() ?: 0L,
+                name = parts.drop(6).joinToString("\t")
             )
         }.toList()
     }
@@ -185,15 +243,16 @@ object NyxoCore {
 
     /** Parsed form of [nativeStat]. */
     fun stat(handle: Long, nodeId: Long): Entry? {
-        val parts = nativeStat(handle, nodeId).split('|', limit = 6)
-        if (parts.size < 6) return null
+        val parts = nativeStat(handle, nodeId).split('|', limit = 7)
+        if (parts.size < 7) return null
         return Entry(
             id = parts[0].toLongOrNull() ?: return null,
             parentId = parts[1].toLongOrNull() ?: 0L,
             isDirectory = parts[2] == "1",
             state = parts[3],
             size = parts[4].toLongOrNull() ?: 0L,
-            name = parts[5]
+            modifiedAt = parts[5].toLongOrNull() ?: 0L,
+            name = parts[6]
         )
     }
 }

@@ -36,7 +36,10 @@ public:
     void logOut() override;
 
     UploadResult uploadFile(const std::string& localPath, int priority,
-                            const ProgressFn& onProgress) override;
+                            const ProgressFn& onProgress,
+                            std::string_view caption = {}) override;
+    std::vector<SavedDocument> findSavedDocuments(std::string_view captionPrefix,
+                                                   int limit) override;
     DownloadResult downloadRange(const std::string& fileId, std::int64_t offset,
                                  std::int64_t limit, int priority,
                                  const ProgressFn& onProgress) override;

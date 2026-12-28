@@ -207,6 +207,11 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
                 // The backend is missing or still starting: start it, then mount
                 // for the user rather than making them press the button twice.
                 "not_running" -> retryStart(thenMount = true)
+                // The local scope for this account could not be opened: show
+                // the real reason rather than the staging-folder hint.
+                "error" -> showLocalError(detail.ifEmpty {
+                    "The local storage for this account could not be opened."
+                })
                 // Staging is missing or unwritable. That is a real local
                 // failure, so say what to do instead of retrying silently.
                 else -> showLocalError(
@@ -257,33 +262,69 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         }, "nyxo-retry-start").start()
     }
 
-    override fun refresh() {
-        val auth = session.authState()
-        val connection = session.connectionState().substringBefore('|')
-        val authorized = auth == "ready"
+    // Last values applied to the widgets. refresh() runs once a second from
+    // MainActivity; re-assigning unchanged text or rebuilding the badge pill
+    // drawable every tick invalidates layout and wakes the UI thread for
+    // nothing. Everything is written only when its source value changed.
+    private var shownBadgeText: String? = null
+    private var shownBadgeConnected: Boolean? = null
+    private var shownAccountText: String? = null
+    private var shownConnectLabel: String? = null
+    private var shownMountEnabled: Boolean? = null
+    private var shownMountLabel: String? = null
+    private var shownStats: String? = null
+    private var shownError: String? = null
+    private var refreshCount = 0
 
-        statusBadge.text = when {
-            !session.isRunning -> "Offline"
-            authorized && connection == "ready" -> "Connected"
+    override fun refresh() {
+        refreshCount++
+        val running = session.isRunning
+        val auth = if (running) session.authState() else "uninitialized"
+        val authorized = auth == "ready"
+        // Connection state only matters (and is only queried) once signed in.
+        val connection = if (authorized) session.connectionState().substringBefore('|') else ""
+        val connected = running && authorized && connection == "ready"
+
+        val badge = when {
+            !running -> "Offline"
+            connected -> "Connected"
             authorized -> "Connecting"
             else -> "Not signed in"
         }
-        val connected = session.isRunning && authorized && connection == "ready"
-        statusBadge.background = NyxoTheme.pill(
-            activity, if (connected) NyxoTheme.TEXT else NyxoTheme.CARD
-        )
-        statusBadge.setTextColor(if (connected) NyxoTheme.INVERTED_TEXT else NyxoTheme.TEXT_SECONDARY)
+        if (shownBadgeText != badge) {
+            shownBadgeText = badge
+            statusBadge.text = badge
+        }
+        if (shownBadgeConnected != connected) {
+            shownBadgeConnected = connected
+            statusBadge.background = NyxoTheme.pill(
+                activity, if (connected) NyxoTheme.TEXT else NyxoTheme.CARD
+            )
+            statusBadge.setTextColor(
+                if (connected) NyxoTheme.INVERTED_TEXT else NyxoTheme.TEXT_SECONDARY
+            )
+        }
 
         // Re-point the button only when it flips between sign-in and sign-out.
         // Re-binding the listener every tick would replace it 60 times a minute
         // for no reason, and can swallow a press that lands mid-rebind.
+        val accountText: String
+        val connectLabel: String
         if (authorized) {
             val account = session.account().split('|')
-            accountLine.text = account.getOrNull(0).orEmpty().ifEmpty { "Signed in" }
-            connectButton.text = "Sign out"
+            accountText = account.getOrNull(0).orEmpty().ifEmpty { "Signed in" }
+            connectLabel = "Sign out"
         } else {
-            accountLine.text = "Not signed in"
-            connectButton.text = "Connect Telegram"
+            accountText = "Not signed in"
+            connectLabel = "Connect Telegram"
+        }
+        if (shownAccountText != accountText) {
+            shownAccountText = accountText
+            accountLine.text = accountText
+        }
+        if (shownConnectLabel != connectLabel) {
+            shownConnectLabel = connectLabel
+            connectButton.text = connectLabel
         }
         if (connectIsSignOut != authorized) {
             connectIsSignOut = authorized
@@ -299,31 +340,52 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
         // or having the core stop makes the volume unreachable, so the button
         // has to go back to "Mount device" or the user is left with a disabled
         // button and no way to mount again.
-        val volumeLive = volumeMounted && session.isRunning && authorized
+        val volumeLive = volumeMounted && running && authorized
         if (volumeMounted && !volumeLive) {
             volumeMounted = false
             volumeButton.visibility = View.GONE
         }
-        mountButton.isEnabled = !volumeLive
-        mountButton.text = if (volumeLive) "Device mounted" else "Mount device"
+        val mountEnabled = !volumeLive
+        if (shownMountEnabled != mountEnabled) {
+            shownMountEnabled = mountEnabled
+            mountButton.isEnabled = mountEnabled
+        }
+        val mountLabel = if (volumeLive) "Device mounted" else "Mount device"
+        if (shownMountLabel != mountLabel) {
+            shownMountLabel = mountLabel
+            mountButton.text = mountLabel
+        }
 
-        if (session.isRunning) {
+        // Byte counters move at upload speed; refreshing them every third tick
+        // is plenty and avoids a JNI call plus string work every second.
+        if (!running) {
+            val text = "The storage engine is not running."
+            if (shownStats != text) {
+                shownStats = text
+                statsLine.text = text
+            }
+        } else if (refreshCount == 1 || refreshCount % 3 == 0) {
             val stats = NyxoCore.stats(session.nativeHandle)
-            statsLine.text = "${Format.bytes(stats.syncedBytes)} stored  ·  " +
+            val text = "${Format.bytes(stats.syncedBytes)} stored  ·  " +
                 "${Format.bytes(stats.pendingBytes)} waiting to upload"
-        } else {
-            statsLine.text = "The storage engine is not running."
+            if (shownStats != text) {
+                shownStats = text
+                statsLine.text = text
+            }
         }
 
         // Never leave a stale failure on screen once things work. A failure this
         // screen raised is only cleared by an explicit success, so it stays
         // readable until the user acts on it.
         val sessionError = session.lastError
-        if (sessionError.isNotEmpty()) {
-            errorLine.text = sessionError
-            errorLine.visibility = View.VISIBLE
-        } else {
-            errorLine.visibility = View.GONE
+        if (shownError != sessionError) {
+            shownError = sessionError
+            if (sessionError.isNotEmpty()) {
+                errorLine.text = sessionError
+                errorLine.visibility = View.VISIBLE
+            } else {
+                errorLine.visibility = View.GONE
+            }
         }
     }
 
@@ -352,6 +414,8 @@ class HomeScreen(activity: MainActivity, session: NyxoSession) :
                 // Stopping first would leave the account authorized in TDLib's
                 // database and the next start would silently sign back in.
                 volumeMounted = false
+                shownMountEnabled = false
+                shownMountLabel = "Signing out…"
                 mountButton.isEnabled = false
                 mountButton.text = "Signing out…"
                 volumeButton.visibility = View.GONE

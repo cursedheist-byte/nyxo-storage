@@ -35,9 +35,9 @@ complete unless it is implemented and verified.
 | **The drive behaves like `C:`** — programs execute from `N:` and installers read packages from it | **Done and verified** | `N:\...
 yxo.exe --version` printed `NYXO STORAGE 0.1.0`; `whoami.exe` copied to `N:` ran; `WindowsInstaller.Installer` opened a 112 MB `.msi` on `N:` and read `ProductName`/`Subject` |
 | **Whole-tree capacity accounting** — free space reflects files at any depth, not only top-level entries | **Done and verified** | nested 5 MiB write to `N:/final/deep/deeper` shrank `FreeSpace` by exactly `5242880` |
-| `nyxo_ctl` command-line front end: `status`, `put`, `get`, `ls`, `stat`, `rm`, `mkdir`, `check`, `recovery-create`, `recovery-restore` | **Done**; every verb exercised against the live account, including `put`/`get`/`stat`/`ls`/`rm` with a real remote delete | `scripts\ctl.bat` |
+| `nyxo_ctl` command-line front end: `status`, `put`, `get`, `ls`, `stat`, `rm`, `mkdir`, `check`, `recovery-create`, `recovery-restore`, `vault-save`, `vault-restore` | **Done**; core verbs exercised against the live account, including `put`/`get`/`stat`/`ls`/`rm` with a real remote delete; vault CLI compiles and unit tests pass against the in-memory backend | `scripts\ctl.bat` |
 
-Full suite: **96 tests in 11 suites, all passing** (`nyxo.exe test`), zero
+Full suite: **101 tests in 12 suites, all passing** (`nyxo.exe test`), zero
 warnings at `/W4 /permissive- /utf-8`.
 
 ### Android status
@@ -45,19 +45,20 @@ warnings at `/W4 /permissive- /utf-8`.
 The Android app compiles and packages cleanly: `:app:assembleRelease` produces
 `app-release.apk` (18 MB, verified not debuggable, lint clean) containing
 `lib/arm64-v8a/{libnyxo.so, libtdjson.so, libc++_shared.so}` and all eleven
-classes, and its JNI surface is verified mechanically — the 35
-`external fun` declarations in `NyxoCore.kt` match the 35 exported
+classes, and its JNI surface is verified mechanically — the 41
+`external fun` declarations in `NyxoCore.kt` match the 41 exported
 `Java_com_nyxo_storage_NyxoCore_*` symbols in `libnyxo.so` exactly, in both
 directions.
 
 What is **not** yet verified: the app has not been launched on a physical device
 or an emulator. No Android device was attached to this machine and no emulator
 system image is installed, and ARM64 code cannot execute on this x86_64 host.
-So the cryptographic path, the document provider and the UI are verified by
-inspection and by compilation, not by running. `nativeSelfCheck()` (the AES-GCM
-round trip, the SHA-256 known-answer test and the TDLib load probe) exists
-precisely so this can be confirmed on a real phone in one tap: **Settings → Run
-self-check** should report `gcm=OK; sha256=OK; tdlib=OK`.
+So the cryptographic path, the document provider, the UI, per-account scoping
+and the Android vault controls are verified by inspection and by compilation,
+not by running. `nativeSelfCheck()` (the AES-GCM round trip, the SHA-256
+known-answer test and the TDLib load probe) exists precisely so this can be
+confirmed on a real phone in one tap: **Settings → Run self-check** should
+report `gcm=OK; sha256=OK; tdlib=OK`.
 
 Benchmarks: see [`docs/benchmarks.md`](docs/benchmarks.md). Engine numbers use
 an in-memory fake backend plus the real AES-256-GCM path; they are local
@@ -85,7 +86,10 @@ Windows are installed. **When they are, nothing extra is shown**: the normal
 window appears. **When something is missing**, one dialog names each missing
 item, says what stops working without it, and offers a single
 **Install and continue** button that downloads and installs everything (one
-UAC prompt), then starts the app normally.
+UAC prompt), then starts the app normally. A downloaded prerequisite installer
+is cached under `%LOCALAPPDATA%\NYXO\cache` until it runs, so dismissing UAC or
+retrying does not download the same 25 MB Microsoft runtime again; each cached
+installer is removed after a successful install or a damaged install attempt.
 
 ### Android
 
@@ -126,10 +130,44 @@ not physical storage.
   document therefore contains ciphertext plus 32 bytes of overhead per block;
   the segment hash and per-chunk SHA-256 remain plaintext/logical values.
 - The master key is 32 random bytes, stored in `keys\master.key` protected with
-  Windows DPAPI (current user). It is never printed and is wiped from memory
+  Windows DPAPI (current user) on Windows and wrapped by an Android Keystore
+  AES-256-GCM key on Android. It is never printed and is wiped from memory
   after use.
-- The TDLib session database uses a separate passphrase derived from the master
-  key, so an authorized Telegram session is not left in a plaintext SQLite file.
+- **Per-account local scopes.** The first Telegram account to sign in on a
+  device owns the legacy locations (`keys\master.key`, `meta\nyxo.db`,
+  `staging\`, and the legacy Keystore alias/app directories on Android). Any
+  additional account gets `accounts\<userId>\...` with its own wrapped master
+  key, metadata database and staging directory, so signing out and into another
+  account never mixes or exposes another account's files. The TDLib session
+  database keeps its own stable key (DPAPI file on Windows, Keystore alias on
+  Android; seeded from the legacy primary key on upgrade so an existing session
+  still opens), so adopting a vault's account master key never locks the
+  signed-in Telegram session out of its database.
+- **Encrypted vault (Telegram-backed backup and restore).** In Settings on
+  Windows or Android set a vault passphrase (at least 8 characters; kept in
+  memory for the session only, never written to disk), then press **Back up
+  now** or enable automatic backup. Automatic backup uploads once the metadata
+  has been quiet for about 20 seconds. A vault is one Telegram document in
+  Saved Messages captioned `NYXOVAULT1 v=1 acct=<id> ts=<ms> bytes=<n>`. It
+  carries the account master key wrapped with a key derived from the passphrase
+  (PBKDF2-HMAC-SHA256, 300,000 iterations, fresh salt and nonces) and the file
+  index snapshot (directories, `Synced` files, confirmed segments and verified
+  chunks; no staging paths) encrypted with AES-256-GCM under the account master
+  key. The passphrase is never stored or sent in clear. After a new backup is
+  confirmed, older snapshots for that account are deleted.
+- **Restore rules.** Restore downloads the newest vault for the signed-in
+  account. If the vault carries a different master key and the local store has
+  no files yet (fresh install), the key is saved to DPAPI/Keystore and adopted
+  before the snapshot is applied. If local files already exist, a differing key
+  is refused with an explanation, and when keys match existing local nodes are
+  kept: directories merge by name, differing local file contents are never
+  overwritten (a warning is shown), and files not present in the snapshot stay.
+  Only `Synced` files are in the snapshot; pending staging files are not
+  included.
+- **Verification status.** The desktop vault paths are covered by unit tests
+  against the in-memory Telegram backend; neither platform has exercised a
+  vault backup/restore against a live Telegram account yet, and the Android
+  side is compile- and inspection-verified only (no device attached).
 - **Back up the key.** If the key file is lost (Windows profile reset, another
   PC, disk failure), encrypted data cannot be read. Create a passphrase recovery
   file and keep it separate:
@@ -142,7 +180,31 @@ not physical storage.
 - **Not encrypted:** the local metadata SQLite database (file names, sizes,
   hashes, Telegram message/file ids), the pre-`seal()` staging `.part` file
   (plaintext until sealed), TDLib's log, and plaintext blocks held in RAM/cache.
-  Sealed segment staging files and all engine uploads are encrypted.
+  Sealed segment staging files, all engine uploads and the vault document are
+  encrypted.
+
+## Less data and battery use
+
+- TDLib runs at verbosity 1 with its log capped at 10 MiB, local network
+  statistics off, and a bounded file cache (256 MiB / 7 days) so recently read
+  segments are not downloaded again. The client caches remote-id to local-file-id
+  resolution and the Saved Messages chat id instead of repeating
+  `getRemoteFile`/`createPrivateChat` round trips, and transfer waits are
+  event-driven rather than 100 ms polls.
+- On Android the UI no longer rewrites unchanged widgets every tick, stats and
+  labels are only updated when their source value changes, directory/stat
+  provider calls use one JNI call where possible, and JNI streaming reuses a
+  per-thread buffer instead of allocating a new multi-megabyte array on every
+  read or write. The storage engine batches seal/metadata work in one
+  transaction, caches pending/synced byte totals by metadata version, and removes
+  directories in one transaction.
+- On Windows the prerequisite installer caches downloads under
+  `%LOCALAPPDATA%\NYXO\cache` across UAC cancellations and retries, and the GUI
+  updates tables/cards only when their content changes.
+
+These changes are verified by builds, unit tests and the desktop layout check,
+not by measured on-device data/battery profiling (no Android device was
+available).
 
 ## Not implemented yet (honest list)
 
@@ -381,7 +443,11 @@ the whole-file SHA-256 before renaming the output into place.
 Data lives under `%LOCALAPPDATA%\NYXO` by default (`C:\Users\<you>\AppData\Local\NYXO`);
 override with `NYXO_DATA_DIR`: master key in `keys\master.key`, metadata in
 `meta\nyxo.db`, sealed/pending staging in `staging\`, TDLib session database in
-`tdlib\db` (encrypted) and its file cache in `tdlib\files`.
+`tdlib\db` (encrypted) and its file cache in `tdlib\files`. Additional Telegram
+accounts on the same machine use `accounts\<userId>\` with the same layout. The
+GUI Settings page manages vault passphrase, manual backup and restore; the CLI
+also has `nyxo ctl vault-save` / `vault-restore`, where restore expects the
+account's existing master key (fresh-install key adoption is done by the GUI).
 
 ### TDLib integration bugs found and fixed by the live round-trip
 

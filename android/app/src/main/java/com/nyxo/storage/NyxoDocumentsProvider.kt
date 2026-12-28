@@ -122,7 +122,8 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         // Reporting the full petabyte while the account is not connected would
         // be a figure the file manager shows the user as real.
         var available: Long? = null
-        if (active != null && active.isRunning && active.authorized()) {
+        val authorized = active != null && active.isRunning && active.authorized()
+        if (authorized && active != null) {
             val stats = NyxoCore.stats(active.nativeHandle)
             val used = stats.syncedBytes + stats.pendingBytes
             available = (capacity - used).coerceAtLeast(0L)
@@ -136,7 +137,7 @@ class NyxoDocumentsProvider : DocumentsProvider() {
                 // Format.capacity, not Format.bytes: bytes() is binary so it
                 // would render this decimal petabyte as "909.49 TiB" and
                 // contradict the "1 PB" the app's own dashboard shows.
-                if (active?.authorized() == true) "${Format.capacity(capacity)} on Telegram"
+                if (authorized) "${Format.capacity(capacity)} on Telegram"
                 else "Connect Telegram in the NYXO STORAGE app"
             )
             add(android.R.drawable.ic_menu_upload)                // ICON
@@ -202,20 +203,11 @@ class NyxoDocumentsProvider : DocumentsProvider() {
         val active = session ?: return false
         if (!active.isRunning) return false
 
-        // Walk up from the document being tested, checking each ancestor. Every
-        // step must resolve: a missing node means the chain is broken, and
-        // guessing "true" would let another app file documents under a root
-        // they do not belong to.
-        var current = childId
-        var guard = 0
-        while (current != ROOT_DOCUMENT_NODE && guard++ < 4096) {
-            val node = NyxoCore.stat(active.nativeHandle, current) ?: return false
-            if (node.parentId == parentId) return true
-            if (node.parentId == current) return false // corrupt parent link
-            current = node.parentId
-        }
-        // Reached the root without matching: only the root contains it.
-        return parentId == ROOT_DOCUMENT_NODE
+        // The whole ancestor walk runs in one native call instead of one JNI
+        // stat() round trip per level. Every step must resolve: a missing node
+        // means the chain is broken, and guessing "true" would let another app
+        // file documents under a root they do not belong to.
+        return NyxoCore.nativeIsChild(active.nativeHandle, parentId, childId)
     }
 
     override fun createDocument(
@@ -426,7 +418,10 @@ class NyxoDocumentsProvider : DocumentsProvider() {
                 else mimeTypeFor(node.name)
             )
             add(if (node.isDirectory) 0L else node.size)          // SIZE
-            add(System.currentTimeMillis())                       // LAST_MODIFIED
+            // The node's own timestamp, not the wall clock: a value that changes
+            // on every query makes file managers think the document was just
+            // modified and re-scan or re-fetch thumbnails continuously.
+            add(node.modifiedAt)                                  // LAST_MODIFIED
             add(                                                  // FLAGS
                 if (node.isDirectory) {
                     DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE or
@@ -446,7 +441,7 @@ class NyxoDocumentsProvider : DocumentsProvider() {
             add("NYXO STORAGE")
             add(DocumentsContract.Document.MIME_TYPE_DIR)
             add(0L)
-            add(System.currentTimeMillis())
+            add(0L) // stable root timestamp; see addNodeRow
             add(
                 DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE or
                     DocumentsContract.Document.FLAG_SUPPORTS_DELETE

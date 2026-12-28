@@ -17,6 +17,7 @@ rem %~dp0.. expands to "<repo>\scripts\..", so resolve it to a clean
 rem absolute path before deriving anything else from it.
 for %%A in ("%ROOT%") do set ROOT=%%~fA
 set BUILD=E:\NYXO-build
+if defined NYXO_BUILD_DIR set BUILD=%NYXO_BUILD_DIR%
 if not "%~1"=="" (set OUT=%~1) else (set OUT=%ROOT%\dist)
 set STAGE=%TEMP%\nyxo-package
 

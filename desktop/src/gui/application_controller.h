@@ -55,6 +55,21 @@ struct StatusSnapshot {
     std::uint64_t metadataSyncedBytes = 0;
     std::uint64_t metadataPendingBytes = 0;
     std::int64_t rootNodeId = 0;
+    // Bumped by the metadata store on every committed change. The GUI uses it
+    // to avoid rebuilding tables and to know when an automatic vault backup is
+    // due.
+    std::uint64_t metadataVersion = 0;
+};
+
+// State of the encrypted, Telegram-backed index vault (cross-device restore).
+struct VaultStatus {
+    bool passphraseSet = false;   // kept in memory for this session only
+    bool telegramReady = false;
+    std::uint64_t accountId = 0;
+    bool lastOk = false;
+    std::string lastMessage;      // outcome of the last backup/restore
+    std::uint64_t metadataVersion = 0;
+    std::uint64_t backedUpVersion = 0;  // metadata version last uploaded
 };
 
 // One row in the transfer manager. Real engine data only.
@@ -147,6 +162,16 @@ public:
 
     // Re-queue uploads that previously failed (for example while offline).
     std::size_t retryFailedUploads(std::string* error);
+
+    // ---- encrypted index vault (cross-device restore) --------------------
+    // The passphrase lives only in memory for this session. It wraps the
+    // account master key inside the encrypted snapshot uploaded to Telegram
+    // Saved Messages; it is never written to disk or logged.
+    VaultStatus vaultStatus() const;
+    bool setVaultPassphrase(std::string_view passphrase, std::string* error);
+    void clearVaultPassphrase();
+    bool backupVault(std::string* info, std::string* error);
+    bool restoreVault(std::string* info, std::string* error);
 
     // ---- paths / identity ------------------------------------------------
     std::filesystem::path dataRoot() const;

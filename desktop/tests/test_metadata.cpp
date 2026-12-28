@@ -411,3 +411,49 @@ TEST(Metadata, UpdateNodePersistsFields) {
     n.id = 999999;
     EXPECT_FALSE(store.updateNode(n, &err));
 }
+
+TEST(Metadata, RunInTransactionCommitsAndRollsBackAtomically) {
+    TempDb tmp;
+    MetadataStore store;
+    ASSERT_TRUE(store.open(tmp.path(), &err)) << err;
+    const auto versionBefore = store.mutationVersion();
+
+    ASSERT_TRUE(store.runInTransaction(
+        [&] {
+            const auto dir = store.insertNode(dirNode(kRootId, "batch"), &err);
+            if (dir == 0) return false;
+            return store.insertNode(fileNode(dir, "one.txt", 10), &err) != 0;
+        },
+        &err))
+        << err;
+    EXPECT_GT(store.mutationVersion(), versionBefore);
+    const auto batch = store.child(kRootId, "batch");
+    ASSERT_TRUE(batch.has_value());
+    ASSERT_TRUE(store.child(batch->id, "one.txt").has_value());
+
+    // A failing body must leave no partial rows behind.
+    std::string bodyError;
+    EXPECT_FALSE(store.runInTransaction(
+        [&] {
+            if (store.insertNode(fileNode(kRootId, "rolled-back.txt", 5), &err) == 0) return false;
+            bodyError = "simulated failure";
+            return false;
+        },
+        &err));
+    EXPECT_TRUE(store.child(kRootId, "rolled-back.txt") == std::nullopt);
+    EXPECT_EQ(store.children(kRootId).size(), 1u);
+
+    // An insertNodeWithId keeps the explicit id and participates in the same
+    // transaction discipline.
+    Node explicitNode = fileNode(kRootId, "fixed-id.txt", 7);
+    explicitNode.id = 4242;
+    std::int64_t inserted = 0;
+    ASSERT_TRUE(store.runInTransaction(
+        [&] { return (inserted = store.insertNodeWithId(explicitNode, &err)) != 0; }, &err))
+        << err;
+    EXPECT_EQ(inserted, 4242);
+    EXPECT_TRUE(store.node(4242).has_value());
+
+    std::string report;
+    EXPECT_TRUE(store.checkIntegrity(&report)) << report;
+}

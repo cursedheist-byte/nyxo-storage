@@ -86,7 +86,7 @@ public:
     void logOut() override {}
 
     telegram::UploadResult uploadFile(const std::string& localPath, int,
-                                      const ProgressFn&) override {
+                                      const ProgressFn&, std::string_view = {}) override {
         telegram::UploadResult r;
         std::ifstream in(localPath, std::ios::binary);
         std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
@@ -137,6 +137,9 @@ public:
         }
         out.assign(it->second.begin() + offset, it->second.begin() + end);
         return true;
+    }
+    std::vector<telegram::SavedDocument> findSavedDocuments(std::string_view, int) override {
+        return {};
     }
     telegram::RemoteFile fileInfo(const std::string&) override { return {}; }
     bool deleteRemote(std::int64_t, std::int64_t messageId, std::string*) override {
